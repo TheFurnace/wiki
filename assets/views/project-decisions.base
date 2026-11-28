@@ -1,0 +1,42 @@
+filters:
+  and:
+    - 'type == "decision"'
+    - '!file.inFolder("_templates")'
+    - or:
+        - 'this.file.ext == "base"'
+        - 'project == this.slug'
+
+properties:
+  note.status:
+    displayName: "Status"
+  note.work:
+    displayName: "Work"
+  note.supersedes:
+    displayName: "Supersedes"
+  note.summary:
+    displayName: "Summary"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "Accepted"
+    filters:
+      and:
+        - 'status == "accepted"'
+    order:
+      - file.name
+      - summary
+      - work
+      - updated
+  - type: table
+    name: "All Decisions"
+    groupBy:
+      property: note.status
+      direction: ASC
+    order:
+      - file.name
+      - status
+      - summary
+      - supersedes
+      - updated

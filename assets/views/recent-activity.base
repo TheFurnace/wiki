@@ -1,0 +1,28 @@
+filters:
+  and:
+    - 'file.ext == "md"'
+    - '!file.inFolder("_templates")'
+    - 'type != "index"'
+    - 'type != "home"'
+
+properties:
+  note.type:
+    displayName: "Type"
+  note.project:
+    displayName: "Project"
+  note.summary:
+    displayName: "Summary"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "Recently Updated"
+    limit: 50
+    order:
+      - file.name
+      - type
+      - project
+      - summary
+      - updated
+      - file.mtime

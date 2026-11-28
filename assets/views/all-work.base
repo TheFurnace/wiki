@@ -1,0 +1,76 @@
+filters:
+  and:
+    - 'type == "work"'
+    - '!file.inFolder("_templates")'
+
+properties:
+  note.project:
+    displayName: "Project"
+  note.kind:
+    displayName: "Kind"
+  note.status:
+    displayName: "Status"
+  note.branch:
+    displayName: "Branch"
+  note.parent:
+    displayName: "Parent"
+  note.summary:
+    displayName: "Summary"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "Active"
+    filters:
+      and:
+        - 'status != "done"'
+        - 'status != "archived"'
+    groupBy:
+      property: note.project
+      direction: ASC
+    order:
+      - file.name
+      - kind
+      - status
+      - branch
+      - summary
+      - updated
+  - type: table
+    name: "Open Bugs"
+    filters:
+      and:
+        - 'kind == "bug"'
+        - 'status != "done"'
+        - 'status != "archived"'
+    order:
+      - file.name
+      - project
+      - status
+      - summary
+      - updated
+  - type: table
+    name: "Proposals"
+    filters:
+      and:
+        - 'kind == "proposal"'
+        - 'status != "done"'
+        - 'status != "archived"'
+    order:
+      - file.name
+      - project
+      - status
+      - summary
+      - updated
+  - type: table
+    name: "Completed"
+    filters:
+      or:
+        - 'status == "done"'
+        - 'status == "archived"'
+    order:
+      - file.name
+      - project
+      - kind
+      - summary
+      - updated

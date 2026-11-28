@@ -1,0 +1,64 @@
+filters:
+  and:
+    - 'type == "work"'
+    - '!file.inFolder("_templates")'
+    - or:
+        - 'this.file.ext == "base"'
+        - 'project == this.slug'
+
+properties:
+  note.kind:
+    displayName: "Kind"
+  note.status:
+    displayName: "Status"
+  note.branch:
+    displayName: "Branch"
+  note.parent:
+    displayName: "Parent"
+  note.summary:
+    displayName: "Summary"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "Active"
+    filters:
+      and:
+        - 'status != "done"'
+        - 'status != "archived"'
+    groupBy:
+      property: note.kind
+      direction: ASC
+    order:
+      - file.name
+      - status
+      - branch
+      - parent
+      - summary
+      - updated
+  - type: table
+    name: "Plans & Research"
+    filters:
+      or:
+        - 'kind == "plan"'
+        - 'kind == "research"'
+        - 'kind == "verification"'
+    order:
+      - file.name
+      - kind
+      - status
+      - parent
+      - summary
+      - updated
+  - type: table
+    name: "Completed"
+    filters:
+      or:
+        - 'status == "done"'
+        - 'status == "archived"'
+    order:
+      - file.name
+      - kind
+      - summary
+      - updated

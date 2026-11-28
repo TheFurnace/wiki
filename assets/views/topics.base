@@ -1,0 +1,30 @@
+filters:
+  and:
+    - 'type == "topic"'
+    - '!file.inFolder("_templates")'
+
+properties:
+  note.domain:
+    displayName: "Domain"
+  note.summary:
+    displayName: "Summary"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "All Topics"
+    order:
+      - file.name
+      - domain
+      - summary
+      - updated
+  - type: table
+    name: "By Domain"
+    groupBy:
+      property: note.domain
+      direction: ASC
+    order:
+      - file.name
+      - summary
+      - updated

@@ -1,0 +1,40 @@
+filters:
+  and:
+    - 'type == "session"'
+    - '!file.inFolder("_templates")'
+    - or:
+        - 'this.file.ext == "base"'
+        - 'project == this.slug'
+
+properties:
+  note.timestamp:
+    displayName: "Timestamp"
+  note.branch:
+    displayName: "Branch"
+  note.work:
+    displayName: "Work"
+  note.compacted:
+    displayName: "Compacted"
+  note.summary:
+    displayName: "Summary"
+
+views:
+  - type: table
+    name: "Uncompacted"
+    filters:
+      and:
+        - 'compacted == false'
+    order:
+      - file.name
+      - branch
+      - work
+      - summary
+      - timestamp
+  - type: table
+    name: "All Sessions"
+    order:
+      - file.name
+      - compacted
+      - branch
+      - summary
+      - timestamp

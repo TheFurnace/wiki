@@ -1,0 +1,36 @@
+filters:
+  and:
+    - 'type == "project"'
+    - '!file.inFolder("_templates")'
+
+properties:
+  note.status:
+    displayName: "Status"
+  note.summary:
+    displayName: "Summary"
+  note.primary_branch:
+    displayName: "Primary Branch"
+  note.updated:
+    displayName: "Updated"
+
+views:
+  - type: table
+    name: "Active Projects"
+    filters:
+      and:
+        - 'status == "active"'
+    order:
+      - file.name
+      - summary
+      - primary_branch
+      - updated
+  - type: table
+    name: "All Projects"
+    groupBy:
+      property: note.status
+      direction: ASC
+    order:
+      - file.name
+      - status
+      - summary
+      - updated
