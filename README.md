@@ -11,7 +11,8 @@ Naive agent wikis frequently fail in two ways:
 This plugin eliminates both by separating **high-churn writes** from **curated views**:
 * **Append-only checkpoints:** `wiki-checkpoint` always creates a unique immutable session file (`YYYY-MM-DDTHHMMSSZ-<rand4>--<topic>.md`, `compacted: false`) and **never** edits the Project Hub.
 * **Dual frontmatter views:** Native Obsidian Bases (`views/*.base`) render live dashboards for humans with zero Markdown churn, while `scripts/wiki.py` queries the exact same frontmatter for agents and deterministically rebuilds `index.md` under a lockfile.
-* **LSM-style recall (`Hub + Delta`):** `wiki-recall` loads the curated Project Hub, active/branch-matched `work/` items, and only **uncompacted** sessions—staying fresh across parallel agents without bloated reads, and suggesting `wiki-compact` once uncompacted sessions hit the threshold (default: `5`).
+* **LSM-style recall (`Hub + Delta`) & graph-aware surfacing:** `wiki-recall` loads the curated Project Hub, branch/child `work/` items, uncompacted sessions, and 1-hop graph-connected `topics/` & `syntheses/`—suggesting `wiki-compact` once uncompacted sessions hit the threshold (default: `5`). `wiki.py search` and `wiki.py surface` provide zero-dependency multi-term BM25F ranking + 1-hop wikilink expansion.
+* **Proactive Antigravity hooks (`hooks.json`):** Automatically injects compact, pointer-only `[Wiki Context]` manifests at `SessionStart` (repo hub, active/branch work, related topics, or vault overview outside git repos) and on `PreInvocation` when a new user prompt strongly matches unseen notes—deduplicated per conversation with zero repeat spam.
 * **Flexible `work/` items:** `projects/<slug>/work/` handles active branches (`stream`), `bug` reports, feature `proposal`s, `plan`s, `research`, and `verification` summaries, linked via optional `parent: "[[...]]"` frontmatter.
 * **Worktree-aware identity & opt-in git safety:** Parallel `git worktree`s automatically resolve to the same project slug via `git rev-parse --git-common-dir`. Vault git commits are opt-in and file-scoped (`git add/commit -- <only-touched-files>`) behind `.wiki.lock`.
 
@@ -62,6 +63,9 @@ python3 scripts/wiki.py init
 python3 scripts/wiki.py init --vault ~/my-wiki --git
 # Inspect resolved vault path, config, and note counts:
 python3 scripts/wiki.py info
+# Surface a compact, ranked, 1-hop graph-aware pointer pack (session startup or query):
+python3 scripts/wiki.py surface --format markdown
+python3 scripts/wiki.py surface "obsidian base filter" --format markdown
 # Refresh vault views/*.base and _templates/*.md after plugin upgrades (never touches Home.md or user notes):
 python3 scripts/wiki.py sync-assets --dry-run
 python3 scripts/wiki.py sync-assets
@@ -83,9 +87,18 @@ Create `~/.config/wiki/config.json` (or `%APPDATA%\wiki\config.json` on Windows)
 {
   "vaultDir": "~/wiki",
   "compactThreshold": 5,
-  "autoCommit": false
+  "autoCommit": false,
+  "hooks": {
+    "enabled": true,
+    "sessionStart": true,
+    "preInvocation": true,
+    "maxItems": 4,
+    "minScore": 4.5,
+    "maxChars": 1600
+  }
 }
 ```
+(`hooks` is optional and applies to Antigravity's plugin `hooks.json` lifecycle hooks; set `"enabled": false` or toggle `sessionStart` / `preInvocation` individually.)
 
 ## Running Tests
 

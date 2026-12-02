@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hook  # noqa: E402
 import wiki  # noqa: E402
 
 
@@ -431,6 +432,378 @@ class WikiUnitTests(unittest.TestCase):
         self.assertEqual(again["updated"], [])
         rep_ok = wiki.lint_vault(vault_dir=str(self.vault))
         self.assertEqual(rep_ok["invalidBaseViews"], [])
+
+    def test_ranked_multi_term_search_and_filters(self) -> None:
+        wiki.init_vault(vault_dir=str(self.vault))
+        wiki.create_note(
+            "project",
+            vault_dir=str(self.vault),
+            slug="alpha",
+            title="Alpha",
+            summary="Alpha service.",
+        )
+        # Topic with strong title/summary match for multi-word non-contiguous query
+        t1 = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Obsidian Bases Contextual Embeds",
+            domain="obsidian",
+            summary="Use this.slug filters inside embedded .base views.",
+        )
+        # Topic with alias for acronym/synonym recall
+        t2 = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Offline Bubblewrap Sandbox",
+            domain="ai-agents",
+            summary="Isolate local agents without network access.",
+        )
+        wiki.set_fields([t2["relPath"]], ["aliases+=bwrap", "tags+=security"], vault_dir=str(self.vault))
+
+        # Compacted session mentioning the same terms in body only
+        s1 = wiki.create_note(
+            "session",
+            vault_dir=str(self.vault),
+            project="alpha",
+            title="old-notes",
+            summary="Unrelated maintenance work.",
+        )
+        Path(s1["path"]).write_text(
+            Path(s1["path"]).read_text(encoding="utf-8") + "\nMentioned obsidian bases filter briefly.\n",
+            encoding="utf-8",
+        )
+        wiki.set_fields([s1["relPath"]], ["compacted=true"], vault_dir=str(self.vault), touch_updated=False)
+
+        # Multi-term non-contiguous query ranks the topic above the compacted session
+        res = wiki.search_wiki("obsidian bases filter", vault_dir=str(self.vault), scope="wiki")
+        self.assertGreaterEqual(res["count"], 2)
+        self.assertEqual(res["matches"][0]["relPath"], t1["relPath"])
+        self.assertGreater(res["matches"][0]["score"], res["matches"][1]["score"])
+        self.assertIn("base", res["queryTerms"])
+
+        # Exclude compacted sessions
+        res_no_comp = wiki.search_wiki(
+            "obsidian bases filter",
+            vault_dir=str(self.vault),
+            scope="wiki",
+            include_compacted=False,
+        )
+        no_comp_paths = [m["relPath"] for m in res_no_comp["matches"]]
+        self.assertEqual(no_comp_paths[0], t1["relPath"])
+        self.assertNotIn(s1["relPath"], no_comp_paths)
+
+        # Alias + tag + domain filtering
+        res_alias = wiki.search_wiki("bwrap", vault_dir=str(self.vault), scope="wiki", domain="ai-agents", tag="security")
+        self.assertEqual(res_alias["count"], 1)
+        self.assertEqual(res_alias["matches"][0]["relPath"], t2["relPath"])
+
+    def test_richer_context_recall_graph_children_and_non_git_fallback(self) -> None:
+        git_check = wiki.run_git(["--version"], self.root)
+        if not git_check["available"]:
+            self.skipTest("git not available in test environment")
+
+        repo = self.root / "svc"
+        repo.mkdir()
+        run_git_ok(["init", "-b", "feat/auth"], repo)
+        run_git_ok(["config", "user.name", "Test"], repo)
+        run_git_ok(["config", "user.email", "test@local"], repo)
+        (repo / "README.md").write_text("svc\n", encoding="utf-8")
+        run_git_ok(["add", "README.md"], repo)
+        run_git_ok(["commit", "-m", "init"], repo)
+
+        wiki.init_vault(vault_dir=str(self.vault))
+        hub = wiki.create_note(
+            "project",
+            vault_dir=str(self.vault),
+            slug="svc",
+            title="Svc",
+            repo=str(repo),
+            summary="Service hub summary.",
+        )
+        t_out = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="OAuth PKCE Flow",
+            domain="auth",
+            summary="PKCE verifier and challenge handling.",
+        )
+        t_back = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Backlinked Auth Pattern",
+            domain="auth",
+            summary="Cross-project pattern linking back to svc.",
+        )
+        syn = wiki.create_note(
+            "synthesis",
+            vault_dir=str(self.vault),
+            title="Auth Tradeoffs Synthesis",
+            question="Which auth flow?",
+            summary="Compare PKCE and client credentials.",
+        )
+
+        # Link outbound topic + synthesis from hub; link backlink topic -> hub
+        Path(hub["path"]).write_text(
+            Path(hub["path"]).read_text(encoding="utf-8")
+            + f"\n- [[{t_out['relPath'][:-3]}]]\n- [[{syn['relPath'][:-3]}]]\n",
+            encoding="utf-8",
+        )
+        Path(t_back["path"]).write_text(
+            Path(t_back["path"]).read_text(encoding="utf-8") + "\n- [[projects/svc/svc]]\n",
+            encoding="utf-8",
+        )
+
+        # Branch work + child plan linked via parent
+        wiki.create_note(
+            "work",
+            vault_dir=str(self.vault),
+            project="svc",
+            title="Auth Stream",
+            kind="stream",
+            branch="feat/auth",
+            summary="Implement auth flow.",
+        )
+        child = wiki.create_note(
+            "work",
+            vault_dir=str(self.vault),
+            project="svc",
+            title="Auth Plan",
+            kind="plan",
+            parent="[[auth-stream]]",
+            summary="Step-by-step auth rollout.",
+        )
+
+        ctx = wiki.get_context(cwd=str(repo), vault_dir=str(self.vault), query="PKCE verifier")
+        self.assertEqual(ctx["projectSummary"], "Service hub summary.")
+        self.assertEqual([w["relPath"] for w in ctx["branchChildWork"]], [child["relPath"]])
+        related_topic_map = {t["relPath"]: t["via"] for t in ctx["relatedTopics"]}
+        self.assertEqual(related_topic_map.get(t_out["relPath"]), "project-hub")
+        self.assertEqual(related_topic_map.get(t_back["relPath"]), "backlink")
+        self.assertEqual([s["relPath"] for s in ctx["relatedSyntheses"]], [syn["relPath"]])
+        self.assertEqual(ctx["queryMatches"][0]["relPath"], t_out["relPath"])
+
+        # Non-git fallback lists availableProjects and availableDomains
+        non_git = self.root / "plain-dir"
+        non_git.mkdir()
+        ctx_non_git = wiki.get_context(cwd=str(non_git), vault_dir=str(self.vault))
+        self.assertFalse(ctx_non_git["isGitRepo"])
+        self.assertEqual([p["slug"] for p in ctx_non_git["availableProjects"]], ["svc"])
+        self.assertEqual(ctx_non_git["availableDomains"].get("auth"), 2)
+
+    def test_surface_context_graph_expansion_and_budget(self) -> None:
+        wiki.init_vault(vault_dir=str(self.vault))
+        t_seed = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Systemd User Timers in WSL",
+            domain="wsl",
+            summary="Run persistent user timers with explicit PATH injection.",
+        )
+        t_neighbor = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Headless Cron Flock Serialization",
+            domain="linux",
+            summary="Prevent overlapping runs using flock locks.",
+        )
+        Path(t_seed["path"]).write_text(
+            Path(t_seed["path"]).read_text(encoding="utf-8") + f"\nSee [[{t_neighbor['relPath'][:-3]}]].\n",
+            encoding="utf-8",
+        )
+
+        non_git = self.root / "work-dir"
+        non_git.mkdir()
+        surf = wiki.surface_context(
+            query="systemd timer wsl",
+            cwd=str(non_git),
+            vault_dir=str(self.vault),
+            hops=1,
+            max_chars=900,
+        )
+        self.assertEqual(surf["matches"][0]["relPath"], t_seed["relPath"])
+        self.assertEqual([n["relPath"] for n in surf["neighbors"]], [t_neighbor["relPath"]])
+        self.assertIn(t_seed["relPath"], surf["markdown"])
+        self.assertIn(t_neighbor["relPath"], surf["markdown"])
+        self.assertLessEqual(len(surf["markdown"]), 900)
+
+        # Prompt-mode gating suppresses generic prompts
+        generic = wiki.surface_context(
+            query="fix the failing unit test",
+            cwd=str(non_git),
+            vault_dir=str(self.vault),
+            prompt_mode=True,
+        )
+        self.assertEqual(generic["matches"], [])
+        self.assertEqual(generic["markdown"], "")
+
+    def test_antigravity_hooks_json_and_lifecycle_deduplication(self) -> None:
+        # Validate plugin root hooks.json contract
+        hooks_path = wiki.PLUGIN_ROOT / "hooks.json"
+        self.assertTrue(hooks_path.is_file())
+        hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIn("wiki-context", hooks_cfg)
+        self.assertIsInstance(hooks_cfg["wiki-context"]["SessionStart"], list)
+        self.assertIsInstance(hooks_cfg["wiki-context"]["PreInvocation"], list)
+        self.assertIn("scripts/hook.py", hooks_cfg["wiki-context"]["SessionStart"][0]["command"])
+
+        # Build test vault with a project + hub-linked topic + separate unlinked topic
+        git_check = wiki.run_git(["--version"], self.root)
+        if not git_check["available"]:
+            self.skipTest("git not available in test environment")
+
+        repo = self.root / "demo-repo"
+        repo.mkdir()
+        run_git_ok(["init", "-b", "main"], repo)
+        run_git_ok(["config", "user.name", "Test"], repo)
+        run_git_ok(["config", "user.email", "test@local"], repo)
+        (repo / "README.md").write_text("demo\n", encoding="utf-8")
+        run_git_ok(["add", "README.md"], repo)
+        run_git_ok(["commit", "-m", "init"], repo)
+
+        wiki.init_vault(vault_dir=str(self.vault))
+        hub = wiki.create_note(
+            "project",
+            vault_dir=str(self.vault),
+            slug="demo-repo",
+            title="Demo Repo",
+            repo=str(repo),
+            summary="Demo project hub.",
+        )
+        t_hub = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Git Worktree Canonical Identity",
+            domain="git",
+            summary="Use git-common-dir for worktrees.",
+        )
+        t_other = wiki.create_note(
+            "topic",
+            vault_dir=str(self.vault),
+            title="Bubblewrap Offline Sandbox",
+            domain="ai-agents",
+            summary="Isolate local agents with bwrap unshare-all.",
+        )
+        # Add extra unrelated topics so IDF is realistic
+        for i in range(4):
+            wiki.create_note(
+                "topic",
+                vault_dir=str(self.vault),
+                title=f"Filler Topic {i}",
+                domain="misc",
+                summary=f"Unrelated filler note number {i}.",
+            )
+        Path(hub["path"]).write_text(
+            Path(hub["path"]).read_text(encoding="utf-8") + f"\n- [[{t_hub['relPath'][:-3]}]]\n",
+            encoding="utf-8",
+        )
+
+        state_dir = self.root / "hook-state"
+        conv_id = "conv-test-001"
+
+        # 1. SessionStart injects hub + hub-linked topic once
+        r1 = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": str(repo)},
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertIn("injectSteps", r1)
+        msg1 = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(hub["relPath"], msg1)
+        self.assertIn(t_hub["relPath"], msg1)
+
+        # Repeated SessionStart for same conversation is a no-op
+        r1_dup = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": str(repo)},
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r1_dup, {})
+
+        # 2. PreInvocation matching already-seen topic is deduplicated
+        r2 = hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "cwd": str(repo),
+                "lastUserInput": "how does git worktree canonical identity work?",
+            },
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r2, {})
+
+        # 3. PreInvocation matching unseen topic surfaces it once
+        r3 = hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "cwd": str(repo),
+                "lastUserInput": "help me configure bubblewrap offline sandbox",
+            },
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertIn("injectSteps", r3)
+        self.assertIn(t_other["relPath"], r3["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Same prompt again (e.g. tool follow-up invocation) returns {}
+        r3_same = hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "cwd": str(repo),
+                "lastUserInput": "help me configure bubblewrap offline sandbox",
+            },
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r3_same, {})
+
+        # Rephrased prompt for the same already-seen topic also returns {}
+        r3_rephrased = hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "cwd": str(repo),
+                "lastUserInput": "bubblewrap bwrap unshare-all sandbox details",
+            },
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r3_rephrased, {})
+
+        # Explicit /wiki slash command and generic prompts return {}
+        r_slash = hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-test-002",
+                "cwd": str(repo),
+                "lastUserInput": "/wiki:wiki-query bubblewrap sandbox",
+            },
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r_slash, {})
+
+        # Disabling hooks via config suppresses injection
+        self.cfg_path.write_text(json.dumps({"vaultDir": str(self.vault), "hooks": {"enabled": False}}), encoding="utf-8")
+        r_off = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": "conv-test-003", "cwd": str(repo)},
+            state_dir=state_dir,
+            vault_dir=str(self.vault),
+        )
+        self.assertEqual(r_off, {})
+
+        # Subprocess safety: malformed stdin exits 0 with {}
+        proc = subprocess.run(
+            [sys.executable, str(wiki.PLUGIN_ROOT / "scripts" / "hook.py")],
+            input="not valid json",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {})
 
 
 if __name__ == "__main__":

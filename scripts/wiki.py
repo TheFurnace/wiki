@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import math
 import os
 import re
 import secrets
@@ -22,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -38,8 +40,44 @@ VALID_WORK_KINDS = {"stream", "bug", "proposal", "plan", "research", "verificati
 VALID_WORK_STATUSES = {"active", "proposed", "blocked", "parked", "done", "archived"}
 VALID_DECISION_STATUSES = {"accepted", "superseded", "draft"}
 VALID_PROJECT_STATUSES = {"active", "paused", "archived"}
-LIST_KEYS = {"tags", "sources"}
+LIST_KEYS = {"tags", "sources", "aliases"}
 BOOL_KEYS = {"compacted"}
+
+STOPWORDS = {
+    "a", "about", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "done", "for", "from", "had",
+    "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+    "i", "if", "in", "into", "is", "it", "its", "just", "me", "more", "most",
+    "my", "no", "not", "now", "of", "off", "on", "once", "only", "or", "other",
+    "our", "out", "over", "own", "same", "she", "should", "so", "some", "such",
+    "than", "that", "the", "their", "them", "then", "there", "these", "they",
+    "this", "those", "through", "to", "too", "under", "until", "up", "very",
+    "was", "we", "were", "what", "when", "where", "which", "while", "who",
+    "whom", "why", "will", "with", "would", "you", "your", "yours",
+}
+
+PROMPT_EXTRA_STOPWORDS = {
+    "add", "also", "ask", "based", "build", "change", "check", "clean", "code",
+    "continue", "create", "current", "currently", "debug", "delete", "detail",
+    "edit", "error", "existing", "explain", "file", "files", "find", "fix",
+    "get", "give", "go", "good", "help", "implement", "improve", "issue",
+    "keep", "know", "let", "like", "line", "list", "look", "make", "need",
+    "new", "next", "note", "notes", "ok", "okay", "open", "plan", "please",
+    "proceed", "project", "read", "refactor", "related", "relevant", "remove",
+    "repo", "review", "run", "see", "session", "set", "show", "simple", "start",
+    "step", "still", "sure", "take", "tell", "test", "tests", "thank", "thanks",
+    "thing", "think", "try", "update", "use", "using", "want", "way", "work",
+    "write", "yes",
+}
+
+DEFAULT_HOOK_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "sessionStart": True,
+    "preInvocation": True,
+    "maxItems": 4,
+    "minScore": 4.5,
+    "maxChars": 1600,
+}
 
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "project": ("slug", "title", "summary", "status", "updated"),
@@ -132,6 +170,23 @@ def resolve_compact_threshold(explicit: int | None = None) -> int:
 def resolve_auto_commit() -> bool:
     cfg = load_config()
     return bool(cfg.get("autoCommit", False))
+
+
+def resolve_hook_config() -> dict[str, Any]:
+    cfg = load_config()
+    raw = cfg.get("hooks")
+    merged = dict(DEFAULT_HOOK_CONFIG)
+    if isinstance(raw, dict):
+        for key in ("enabled", "sessionStart", "preInvocation"):
+            if isinstance(raw.get(key), bool):
+                merged[key] = raw[key]
+        if isinstance(raw.get("maxItems"), int) and raw["maxItems"] > 0:
+            merged["maxItems"] = raw["maxItems"]
+        if isinstance(raw.get("minScore"), (int, float)) and raw["minScore"] >= 0:
+            merged["minScore"] = float(raw["minScore"])
+        if isinstance(raw.get("maxChars"), int) and raw["maxChars"] >= 200:
+            merged["maxChars"] = raw["maxChars"]
+    return merged
 
 
 @contextlib.contextmanager
@@ -808,6 +863,7 @@ def list_notes(
                 continue
 
         stat = full.stat()
+        tags_list = data.get("tags") if isinstance(data.get("tags"), list) else []
         notes.append(
             {
                 "relPath": rel,
@@ -820,6 +876,7 @@ def list_notes(
                 "branch": data.get("branch", ""),
                 "parent": data.get("parent", ""),
                 "domain": data.get("domain", ""),
+                "tags": [str(x) for x in tags_list],
                 "compacted": data.get("compacted") if "compacted" in data else None,
                 "timestamp": data.get("timestamp", ""),
                 "updated": str(data.get("updated", "")),
@@ -843,11 +900,66 @@ def list_notes(
     return {"wikiDir": str(wiki_dir), "count": len(notes), "notes": notes}
 
 
+def _resolve_link_ref(v_idx: VaultIndex, raw_ref: str) -> list[str]:
+    if not raw_ref:
+        return []
+    links = extract_wikilinks(raw_ref)
+    target = links[0] if links else raw_ref.strip()
+    return v_idx.resolve(target) if target else []
+
+
+def _build_vault_graph(
+    wiki_dir: Path,
+) -> tuple[VaultIndex, dict[str, dict[str, Any]], dict[str, set[str]], dict[str, set[str]]]:
+    """Single-pass compiled note metadata + outbound/inbound wikilink graph."""
+    v_idx = VaultIndex(wiki_dir)
+    nodes: dict[str, dict[str, Any]] = {}
+    outbound: dict[str, set[str]] = {}
+    inbound: dict[str, set[str]] = {}
+
+    for full, rel in v_idx.all_files:
+        if not rel.endswith(".md") or rel.startswith("_templates/") or rel.startswith("raw/"):
+            continue
+        if rel in {"AGENTS.md", "index.md", "Home.md"}:
+            continue
+        raw = full.read_text(encoding="utf-8", errors="replace")
+        has_fm, data, _ = parse_frontmatter(raw)
+        if not has_fm:
+            continue
+        t = str(data.get("type", ""))
+        tags_list = data.get("tags") if isinstance(data.get("tags"), list) else []
+        nodes[rel] = {
+            "relPath": rel,
+            "type": t,
+            "project": data.get("project") or (data.get("slug") if t == "project" else ""),
+            "title": data.get("title") or full.stem,
+            "summary": data.get("summary", ""),
+            "status": data.get("status", ""),
+            "kind": data.get("kind", ""),
+            "branch": data.get("branch", ""),
+            "parent": data.get("parent", ""),
+            "domain": data.get("domain", ""),
+            "tags": [str(x) for x in tags_list],
+            "compacted": data.get("compacted") if "compacted" in data else None,
+            "timestamp": data.get("timestamp", ""),
+            "updated": str(data.get("updated", "")),
+        }
+        out_set = outbound.setdefault(rel, set())
+        for link in extract_wikilinks(raw):
+            for resolved in v_idx.resolve(link):
+                if resolved != rel and resolved.endswith(".md"):
+                    out_set.add(resolved)
+                    inbound.setdefault(resolved, set()).add(rel)
+
+    return v_idx, nodes, outbound, inbound
+
+
 def get_context(
     cwd: str | None = None,
     vault_dir: str | None = None,
     project_override: str | None = None,
     compact_threshold: int | None = None,
+    query: str = "",
 ) -> dict[str, Any]:
     target_cwd = expand_path(cwd) if cwd else Path.cwd().resolve()
     wiki_dir = resolve_wiki_dir(vault_dir)
@@ -870,25 +982,131 @@ def get_context(
         recent_commits = lg["stdout"].splitlines() if lg["ok"] and lg["stdout"] else []
 
     project_slug = slugify(project_override) if project_override else resolve_project_slug(wiki_dir, canonical_root, remote)
-    hub_path = wiki_dir / "projects" / project_slug / f"{project_slug}.md"
+    hub_rel = f"projects/{project_slug}/{project_slug}.md"
+    hub_path = wiki_dir / hub_rel
     hub_exists = hub_path.is_file()
 
-    work_all = list_notes(vault_dir=str(wiki_dir), note_type="work", project=project_slug)["notes"]
+    v_idx, nodes, outbound, inbound = _build_vault_graph(wiki_dir)
+    project_summary = str(nodes[hub_rel].get("summary", "")) if hub_rel in nodes else ""
+
+    work_all = [n for n in nodes.values() if n["type"] == "work" and n["project"] == project_slug]
+    work_all.sort(key=lambda n: (n["timestamp"] or n["updated"], n["relPath"]), reverse=True)
     active_work = [w for w in work_all if w["status"] not in {"done", "archived"}]
     branch_work = [w for w in active_work if branch and w.get("branch") == branch]
 
-    accepted_decisions = list_notes(
-        vault_dir=str(wiki_dir), note_type="decision", project=project_slug, status="accepted"
-    )["notes"]
+    branch_work_paths = {w["relPath"] for w in branch_work}
+    branch_child_work: list[dict[str, Any]] = []
+    if branch_work_paths:
+        for w in active_work:
+            if w["relPath"] in branch_work_paths:
+                continue
+            parent_ref = str(w.get("parent", ""))
+            if not parent_ref:
+                continue
+            resolved_parents = _resolve_link_ref(v_idx, parent_ref)
+            if any(rp in branch_work_paths for rp in resolved_parents):
+                branch_child_work.append(w)
 
-    uncompacted_sessions = list_notes(
-        vault_dir=str(wiki_dir), note_type="session", project=project_slug, compacted="false", sort_by="name"
-    )["notes"]
+    accepted_decisions = [
+        n
+        for n in nodes.values()
+        if n["type"] == "decision" and n["project"] == project_slug and n["status"] == "accepted"
+    ]
+    accepted_decisions.sort(key=lambda n: (n["timestamp"] or n["updated"], n["relPath"]), reverse=True)
+
+    uncompacted_sessions = [
+        n
+        for n in nodes.values()
+        if n["type"] == "session" and n["project"] == project_slug and n.get("compacted") is False
+    ]
+    uncompacted_sessions.sort(key=lambda n: n["relPath"])
+
+    # Graph-connected topics and syntheses (outbound from project artifacts + inbound backlinks)
+    related_via: dict[str, tuple[int, str]] = {}
+
+    def _record_related(target_rel: str, priority: int, via: str) -> None:
+        node = nodes.get(target_rel)
+        if not node or node["type"] not in {"topic", "synthesis"}:
+            return
+        prev = related_via.get(target_rel)
+        if prev is None or priority < prev[0]:
+            related_via[target_rel] = (priority, via)
+
+    if hub_exists:
+        for target_rel in outbound.get(hub_rel, ()):
+            _record_related(target_rel, 0, "project-hub")
+        for w in [*branch_work, *branch_child_work]:
+            for target_rel in outbound.get(w["relPath"], ()):
+                _record_related(target_rel, 1, "branch-work")
+        for w in active_work:
+            for target_rel in outbound.get(w["relPath"], ()):
+                _record_related(target_rel, 2, "active-work")
+        for d in accepted_decisions:
+            for target_rel in outbound.get(d["relPath"], ()):
+                _record_related(target_rel, 3, "decision")
+        for s in uncompacted_sessions:
+            for target_rel in outbound.get(s["relPath"], ()):
+                _record_related(target_rel, 4, "session")
+
+        project_anchor_paths = {hub_rel} | {w["relPath"] for w in active_work} | {d["relPath"] for d in accepted_decisions}
+        for anchor in project_anchor_paths:
+            for src_rel in inbound.get(anchor, ()):
+                _record_related(src_rel, 5, "backlink")
+
+    def _pack_related(note_type: str) -> list[dict[str, Any]]:
+        items: list[tuple[int, str, dict[str, Any]]] = []
+        for rel, (prio, via) in related_via.items():
+            node = nodes[rel]
+            if node["type"] != note_type:
+                continue
+            items.append(
+                (
+                    prio,
+                    rel,
+                    {
+                        "relPath": rel,
+                        "title": node["title"],
+                        "summary": node["summary"],
+                        "domain": node["domain"],
+                        "tags": node["tags"],
+                        "updated": node["updated"],
+                        "via": via,
+                    },
+                )
+            )
+        items.sort(key=lambda item: item[2]["updated"] or "", reverse=True)
+        items.sort(key=lambda item: (item[0], item[1]))
+        return [entry for _, _, entry in items]
+
+    related_topics = _pack_related("topic")
+    related_syntheses = _pack_related("synthesis")
+
+    available_projects: list[dict[str, Any]] = []
+    available_domains: dict[str, int] = {}
+    if not is_git_repo or not hub_exists:
+        proj_nodes = [n for n in nodes.values() if n["type"] == "project" and n["status"] != "archived"]
+        proj_nodes.sort(key=lambda n: n["project"] or n["relPath"])
+        for p in proj_nodes:
+            available_projects.append(
+                {
+                    "slug": p["project"],
+                    "relPath": p["relPath"],
+                    "title": p["title"],
+                    "summary": p["summary"],
+                    "status": p["status"],
+                }
+            )
+        dom_counts: Counter[str] = Counter()
+        for n in nodes.values():
+            if n["type"] == "topic":
+                dom = n["domain"] or "general"
+                dom_counts[dom] += 1
+        available_domains = dict(sorted(dom_counts.items()))
 
     uncompacted_count = len(uncompacted_sessions)
     compaction_recommended = uncompacted_count >= threshold
 
-    return {
+    result: dict[str, Any] = {
         "cwd": str(target_cwd),
         "wikiDir": str(wiki_dir),
         "gitAvailable": git_available,
@@ -902,13 +1120,19 @@ def get_context(
         "statusShort": status_short,
         "recentCommits": recent_commits,
         "projectSlug": project_slug,
+        "projectSummary": project_summary,
         "projectHubPath": str(hub_path),
-        "projectHubRelPath": f"projects/{project_slug}/{project_slug}.md",
+        "projectHubRelPath": hub_rel,
         "projectHubExists": hub_exists,
         "branchWork": branch_work,
+        "branchChildWork": branch_child_work,
         "activeWork": active_work,
         "acceptedDecisions": accepted_decisions,
         "uncompactedSessions": uncompacted_sessions,
+        "relatedTopics": related_topics,
+        "relatedSyntheses": related_syntheses,
+        "availableProjects": available_projects,
+        "availableDomains": available_domains,
         "uncompactedCount": uncompacted_count,
         "compactThreshold": threshold,
         "compactionRecommended": compaction_recommended,
@@ -918,6 +1142,21 @@ def get_context(
             else ""
         ),
     }
+
+    if query.strip():
+        surf = surface_context(
+            query=query,
+            cwd=str(target_cwd),
+            vault_dir=str(wiki_dir),
+            project_override=project_override,
+            limit=6,
+            hops=1,
+            _precomputed_ctx=result,
+        )
+        result["queryMatches"] = surf["matches"]
+        result["queryNeighbors"] = surf["neighbors"]
+
+    return result
 
 
 def create_note(
@@ -1234,22 +1473,103 @@ def rebuild_index(vault_dir: str | None = None) -> dict[str, Any]:
     }
 
 
-def search_wiki(
-    query: str,
-    vault_dir: str | None = None,
-    scope: str = "all",
-    note_type: str | None = None,
-    project: str | None = None,
-    limit: int = 30,
-) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
-    pattern = re.compile(re.escape(query), re.IGNORECASE)
-    matches: list[dict[str, Any]] = []
+# ---------------------------------------------------------------------------
+# Tokenization, Ranked BM25F Search, and Graph-Aware Context Surfacing
+# ---------------------------------------------------------------------------
 
-    for full, rel in walk_files(wiki_dir, extensions=(".md", ".txt")):
+
+def _normalize_token(tok: str) -> str:
+    t = tok.lower()
+    if len(t) > 4 and t.endswith("ies"):
+        return t[:-3] + "y"
+    if len(t) > 4 and t.endswith(("sses", "xes", "zes", "ches", "shes")):
+        return t[:-2]
+    if len(t) > 3 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "as")):
+        return t[:-1]
+    return t
+
+
+def tokenize_text(text: str) -> list[str]:
+    """Extract normalized tokens while preserving compound identifiers and sub-parts."""
+    if not text:
+        return []
+    tokens: list[str] = []
+    for match in re.finditer(r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*", text.lower()):
+        compound = match.group(0)
+        if len(compound) >= 2:
+            tokens.append(_normalize_token(compound))
+        parts = re.split(r"[._-]+", compound)
+        if len(parts) > 1:
+            for part in parts:
+                if len(part) >= 2:
+                    tokens.append(_normalize_token(part))
+    return tokens
+
+
+def extract_query_terms(query: str, *, prompt_mode: bool = False) -> list[str]:
+    raw_tokens = tokenize_text(query)
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for tok in raw_tokens:
+        if tok not in seen:
+            seen.add(tok)
+            deduped.append(tok)
+
+    stop = STOPWORDS | PROMPT_EXTRA_STOPWORDS if prompt_mode else STOPWORDS
+    filtered = [t for t in deduped if t not in stop and not t.isdigit()]
+    if filtered:
+        return filtered
+    return [] if prompt_mode else deduped
+
+
+def _type_weight(doc: dict[str, Any]) -> float:
+    t = doc["type"]
+    status = doc["status"]
+    if t in {"topic", "synthesis"}:
+        return 1.20
+    if t == "decision":
+        if status == "accepted":
+            return 1.15
+        if status == "superseded":
+            return 0.65
+        return 0.90
+    if t == "project":
+        return 1.10 if status in {"", "active"} else 0.75
+    if t == "work":
+        if status in {"active", "blocked"}:
+            return 1.15
+        if status in {"done", "archived"}:
+            return 0.70
+        return 1.00
+    if t == "session":
+        return 0.95 if doc.get("compacted") is False else 0.55
+    if t == "raw":
+        return 0.75
+    return 0.90
+
+
+def _load_searchable_docs(
+    wiki_dir: Path,
+    *,
+    scope: str = "all",
+    include_meta_for_type: str | None = None,
+    build_graph: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, set[str]], dict[str, set[str]]]:
+    v_idx = VaultIndex(wiki_dir) if build_graph else None
+    file_iter = (
+        [(full, rel) for full, rel in v_idx.all_files if rel.lower().endswith((".md", ".txt"))]
+        if v_idx is not None
+        else walk_files(wiki_dir, extensions=(".md", ".txt"))
+    )
+    docs: list[dict[str, Any]] = []
+    nodes: dict[str, dict[str, Any]] = {}
+    outbound: dict[str, set[str]] = {}
+    inbound: dict[str, set[str]] = {}
+
+    for full, rel in file_iter:
         if rel.startswith("_templates/"):
             continue
-        if rel in {"index.md", "Home.md", "AGENTS.md"} and note_type is None:
+        if rel in {"index.md", "Home.md", "AGENTS.md"} and include_meta_for_type is None:
             continue
         if scope == "wiki" and rel.startswith("raw/"):
             continue
@@ -1257,36 +1577,676 @@ def search_wiki(
             continue
 
         raw = full.read_text(encoding="utf-8", errors="replace")
-        _, data, _ = parse_frontmatter(raw)
+        has_fm, data, body = parse_frontmatter(raw)
         t = str(data.get("type") or ("raw" if rel.startswith("raw/") else "note"))
-        if note_type and t != note_type:
+        title = str(data.get("title") or full.stem)
+        summary = str(data.get("summary", ""))
+        question = str(data.get("question", ""))
+        domain = str(data.get("domain", ""))
+        project = str(data.get("project") or (data.get("slug") if t == "project" else ""))
+        branch = str(data.get("branch", ""))
+        status = str(data.get("status", ""))
+        kind = str(data.get("kind", ""))
+        tags_raw = data.get("tags")
+        tags = [str(x) for x in tags_raw] if isinstance(tags_raw, list) else []
+        aliases_raw = data.get("aliases")
+        if isinstance(aliases_raw, list):
+            aliases = [str(x) for x in aliases_raw]
+        elif isinstance(aliases_raw, str) and aliases_raw:
+            aliases = [aliases_raw]
+        else:
+            aliases = []
+
+        heading_lines = [m.group(1) for m in re.finditer(r"(?m)^#{1,4}\s+(.+)$", body)]
+
+        title_counts = Counter(tokenize_text(f"{title} {full.stem}"))
+        meta_counts = Counter(tokenize_text(" ".join([*aliases, *tags, domain, project, branch])))
+        summary_counts = Counter(tokenize_text(f"{summary} {question}"))
+        heading_counts = Counter(tokenize_text(" ".join(heading_lines)))
+        body_counts = Counter(tokenize_text(body))
+
+        weighted_tf: dict[str, float] = {}
+        for counts, weight in (
+            (title_counts, 6.0),
+            (meta_counts, 3.0),
+            (summary_counts, 2.5),
+            (heading_counts, 1.5),
+            (body_counts, 1.0),
+        ):
+            for tok, cnt in counts.items():
+                weighted_tf[tok] = weighted_tf.get(tok, 0.0) + cnt * weight
+
+        weighted_len = max(1.0, sum(weighted_tf.values()))
+        title_terms = set(title_counts)
+        high_signal_terms = title_terms | set(meta_counts) | set(summary_counts)
+
+        doc_entry = {
+            "relPath": rel,
+            "full": full,
+            "raw": raw,
+            "type": t,
+            "project": project,
+            "title": title,
+            "summary": summary,
+            "status": status,
+            "kind": kind,
+            "branch": branch,
+            "domain": domain,
+            "tags": tags,
+            "aliases": aliases,
+            "compacted": data.get("compacted") if "compacted" in data else None,
+            "updated": str(data.get("updated", "")),
+            "weighted_tf": weighted_tf,
+            "weighted_len": weighted_len,
+            "title_terms": title_terms,
+            "high_signal_terms": high_signal_terms,
+        }
+        docs.append(doc_entry)
+
+        if v_idx is not None and rel.endswith(".md") and not rel.startswith("raw/") and has_fm:
+            nodes[rel] = doc_entry
+            out_set = outbound.setdefault(rel, set())
+            for link in extract_wikilinks(raw):
+                for resolved in v_idx.resolve(link):
+                    if resolved != rel and resolved.endswith(".md"):
+                        out_set.add(resolved)
+                        inbound.setdefault(resolved, set()).add(rel)
+
+    return docs, nodes, outbound, inbound
+
+
+def _extract_hit_lines(
+    raw: str,
+    rel: str,
+    query_terms: list[str],
+    literal_phrase: str,
+    max_hits: int = 5,
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    rel_lower = rel.lower()
+    rel_tokens = set(tokenize_text(rel))
+    if (literal_phrase and literal_phrase in rel_lower) or any(
+        q in rel_tokens or (len(q) >= 4 and any(t.startswith(q) for t in rel_tokens)) for q in query_terms
+    ):
+        hits.append({"line": 0, "text": f"[filename] {rel}"})
+
+    scored_lines: list[tuple[int, int, str]] = []
+    for idx, line in enumerate(raw.replace("\r\n", "\n").split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped or stripped == "---":
             continue
-        if project and str(data.get("project") or data.get("slug") or "") != project:
+        low = stripped.lower()
+        line_score = 0
+        if literal_phrase and len(literal_phrase) >= 2 and literal_phrase in low:
+            line_score += 10
+        if query_terms:
+            line_tokens = set(tokenize_text(stripped))
+            matched_on_line = sum(
+                1
+                for q in query_terms
+                if q in line_tokens or (len(q) >= 4 and any(t.startswith(q) for t in line_tokens))
+            )
+            line_score += matched_on_line * 2
+        if line_score > 0:
+            scored_lines.append((line_score, idx, stripped[:180]))
+
+    scored_lines.sort(key=lambda item: (-item[0], item[1]))
+    remaining = max(0, max_hits - len(hits))
+    for _, idx, text in scored_lines[:remaining]:
+        hits.append({"line": idx, "text": text})
+    return hits
+
+
+def _score_documents(
+    docs: list[dict[str, Any]],
+    query: str,
+    *,
+    note_type: str | None = None,
+    project: str | None = None,
+    domain: str | None = None,
+    tag: str | None = None,
+    include_compacted: bool = True,
+    exclude: set[str] | None = None,
+    boost_project: str | None = None,
+    boost_paths: set[str] | None = None,
+    prompt_mode: bool = False,
+    min_score: float = 0.0,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    query_terms = extract_query_terms(query, prompt_mode=prompt_mode)
+    literal_phrase = query.strip().lower()
+    if not query_terms and (prompt_mode or not literal_phrase):
+        return query_terms, []
+
+    total_docs = len(docs)
+    if total_docs == 0:
+        return query_terms, []
+
+    df: Counter[str] = Counter()
+    for d in docs:
+        for tok in d["weighted_tf"]:
+            df[tok] += 1
+
+    avg_dl = sum(d["weighted_len"] for d in docs) / total_docs
+    k1 = 1.5
+    b = 0.75
+    exclude_set = exclude or set()
+    boost_path_set = boost_paths or set()
+    scored: list[dict[str, Any]] = []
+
+    for d in docs:
+        rel = d["relPath"]
+        if rel in exclude_set:
+            continue
+        if note_type and d["type"] != note_type:
+            continue
+        if project and d["project"] != project:
+            continue
+        if domain and d["domain"].lower() != domain.lower():
+            continue
+        if tag and tag.lower() not in [x.lower() for x in d["tags"]]:
+            continue
+        if not include_compacted and d["type"] == "session" and d.get("compacted") is True:
+            continue
+        if prompt_mode:
+            if d["type"] == "session" and d.get("compacted") is True:
+                continue
+            if d["type"] == "work" and d["status"] in {"done", "archived"}:
+                continue
+            if d["type"] == "decision" and d["status"] == "superseded":
+                continue
+            if d["type"] == "raw":
+                continue
+
+        wtf = d["weighted_tf"]
+        doc_len = d["weighted_len"]
+        title_terms = d["title_terms"]
+        hs_terms = d["high_signal_terms"]
+
+        bm25 = 0.0
+        matched_terms: list[str] = []
+        title_matched: list[str] = []
+        high_signal_matched: list[str] = []
+        best_idf = 0.0
+
+        for q in query_terms:
+            tf = wtf.get(q, 0.0)
+            matched_key = q
+            if tf <= 0.0 and len(q) >= 4:
+                best_pref_tf = 0.0
+                best_pref_key = ""
+                for tok, tok_tf in wtf.items():
+                    if tok.startswith(q) and tok_tf > best_pref_tf:
+                        best_pref_tf = tok_tf
+                        best_pref_key = tok
+                if best_pref_tf > 0.0:
+                    tf = best_pref_tf * 0.65
+                    matched_key = best_pref_key
+
+            if tf <= 0.0:
+                continue
+
+            matched_terms.append(q)
+            if q in title_terms or matched_key in title_terms:
+                title_matched.append(q)
+            if q in hs_terms or matched_key in hs_terms:
+                high_signal_matched.append(q)
+
+            doc_freq = df.get(matched_key, 1)
+            idf = math.log(1.0 + (total_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+            if idf > best_idf:
+                best_idf = idf
+            denom = tf + k1 * (1.0 - b + b * (doc_len / avg_dl))
+            bm25 += idf * (tf * (k1 + 1.0)) / denom
+
+        literal_hit = False
+        if not prompt_mode and len(literal_phrase) >= 2:
+            if (
+                literal_phrase in rel.lower()
+                or literal_phrase in d["title"].lower()
+                or literal_phrase in d["summary"].lower()
+                or literal_phrase in d["raw"].lower()
+            ):
+                literal_hit = True
+
+        if bm25 <= 0.0 and not literal_hit:
             continue
 
-        hits: list[dict[str, Any]] = []
-        if pattern.search(rel):
-            hits.append({"line": 0, "text": f"[filename] {rel}"})
-        for idx, line in enumerate(raw.replace("\r\n", "\n").split("\n"), start=1):
-            if pattern.search(line):
-                hits.append({"line": idx, "text": line.strip()[:180]})
-                if len(hits) >= 5:
-                    break
+        score = bm25 if bm25 > 0.0 else 2.0
+        if literal_hit and len(query_terms) >= 2:
+            score = score * 1.30 + 1.0
+        if len(title_matched) >= 2:
+            score += 1.75 * len(title_matched)
+        elif len(title_matched) == 1 and len(query_terms) <= 2:
+            score += 1.0
 
-        if hits:
-            matches.append(
+        if query_terms:
+            if prompt_mode:
+                denom_terms = min(len(query_terms), 4)
+                coverage = min(1.0, len(matched_terms) / max(1, denom_terms))
+            else:
+                coverage = len(matched_terms) / len(query_terms)
+            score *= 0.45 + 0.55 * coverage
+
+        score *= _type_weight(d)
+
+        if (boost_project and d["project"] == boost_project) or rel in boost_path_set:
+            score *= 1.20
+
+        if prompt_mode:
+            has_high_signal = len(high_signal_matched) >= 1 and (len(matched_terms) >= 2 or best_idf >= 1.5)
+            if not has_high_signal:
+                continue
+
+        if score < min_score:
+            continue
+
+        scored.append(
+            {
+                "doc": d,
+                "score": round(score, 3),
+                "matchedTerms": matched_terms,
+                "highSignalTerms": high_signal_matched,
+            }
+        )
+
+    scored.sort(key=lambda item: (-item["score"], item["doc"]["updated"] == "", item["doc"]["relPath"]))
+    return query_terms, scored
+
+
+def search_wiki(
+    query: str,
+    vault_dir: str | None = None,
+    scope: str = "all",
+    note_type: str | None = None,
+    project: str | None = None,
+    domain: str | None = None,
+    tag: str | None = None,
+    include_compacted: bool = True,
+    limit: int = 30,
+) -> dict[str, Any]:
+    wiki_dir = resolve_wiki_dir(vault_dir)
+    docs, _, _, _ = _load_searchable_docs(wiki_dir, scope=scope, include_meta_for_type=note_type, build_graph=False)
+    query_terms, scored = _score_documents(
+        docs,
+        query,
+        note_type=note_type,
+        project=project,
+        domain=domain,
+        tag=tag,
+        include_compacted=include_compacted,
+        prompt_mode=False,
+    )
+
+    literal_phrase = query.strip().lower()
+    matches: list[dict[str, Any]] = []
+    for item in scored[:limit]:
+        d = item["doc"]
+        hits = _extract_hit_lines(d["raw"], d["relPath"], query_terms, literal_phrase, max_hits=5)
+        if not hits:
+            hits = [{"line": 0, "text": f"[match] {d['title']}"}]
+        matches.append(
+            {
+                "relPath": d["relPath"],
+                "type": d["type"],
+                "project": d["project"],
+                "title": d["title"],
+                "summary": d["summary"],
+                "domain": d["domain"],
+                "status": d["status"],
+                "kind": d["kind"],
+                "tags": d["tags"],
+                "updated": d["updated"],
+                "score": item["score"],
+                "matchedTerms": item["matchedTerms"],
+                "hits": hits,
+            }
+        )
+
+    return {
+        "wikiDir": str(wiki_dir),
+        "query": query,
+        "queryTerms": query_terms,
+        "count": len(matches),
+        "matches": matches,
+    }
+
+
+def _truncate_summary(text: str, max_len: int = 160) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _format_note_pointer(note: dict[str, Any], extra_tag: str = "") -> str:
+    rel = note["relPath"]
+    meta_parts = [p for p in (note.get("type"), note.get("domain") or note.get("project"), note.get("kind"), extra_tag) if p]
+    meta = f" [{', '.join(meta_parts)}]" if meta_parts else ""
+    summary = _truncate_summary(str(note.get("summary", "")))
+    return f"- `{rel}`{meta} — {summary}" if summary else f"- `{rel}`{meta}"
+
+
+def _join_with_budget(header: str, body_lines: list[str], footer: str, max_chars: int) -> str:
+    lines = [header]
+    used = len(header) + len(footer) + 2
+    for line in body_lines:
+        if used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if footer:
+        lines.append(footer)
+    return "\n".join(lines)
+
+
+def surface_context(
+    query: str = "",
+    *,
+    cwd: str | None = None,
+    vault_dir: str | None = None,
+    project_override: str | None = None,
+    scope: str = "wiki",
+    limit: int = 6,
+    hops: int = 1,
+    min_score: float = 0.0,
+    exclude: set[str] | list[str] | None = None,
+    prompt_mode: bool = False,
+    max_chars: int = 2000,
+    _precomputed_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    wiki_dir = resolve_wiki_dir(vault_dir)
+    exclude_set = set(exclude or ())
+
+    if not wiki_dir.is_dir():
+        return {
+            "wikiDir": str(wiki_dir),
+            "vaultExists": False,
+            "mode": "query" if query.strip() else "session",
+            "query": query,
+            "matches": [],
+            "neighbors": [],
+            "surfacedPaths": [],
+            "markdown": "",
+        }
+
+    # Mode 1: Session/repo startup surfacing (no query)
+    if not query.strip():
+        ctx = (
+            _precomputed_ctx
+            if _precomputed_ctx is not None
+            else get_context(cwd=cwd, vault_dir=str(wiki_dir), project_override=project_override)
+        )
+        project_slug = ctx["projectSlug"] if ctx["projectHubExists"] else ""
+        hub_rel = ctx["projectHubRelPath"] if ctx["projectHubExists"] else ""
+        body_lines: list[str] = []
+        surfaced: list[str] = []
+        pointers: list[dict[str, Any]] = []
+
+        if ctx["projectHubExists"]:
+            summary = _truncate_summary(ctx.get("projectSummary", ""))
+            header = f"[Wiki Context] Vault: `{wiki_dir}` | Project: `{project_slug}` (`{hub_rel}`)"
+            if summary:
+                header += f" — {summary}"
+            if hub_rel not in exclude_set:
+                surfaced.append(hub_rel)
+
+            branch_items = [*ctx["branchWork"], *ctx["branchChildWork"]]
+            branch_paths = {w["relPath"] for w in branch_items}
+            other_active = [w for w in ctx["activeWork"] if w["relPath"] not in branch_paths]
+
+            if branch_items:
+                body_lines.append(f"Branch work (`{ctx['branch']}`):")
+                for w in branch_items[:limit]:
+                    if w["relPath"] in exclude_set:
+                        continue
+                    body_lines.append(_format_note_pointer(w, extra_tag=w.get("status", "")))
+                    surfaced.append(w["relPath"])
+                    pointers.append(w)
+
+            if other_active:
+                body_lines.append("Active work:")
+                for w in other_active[: max(2, limit // 2)]:
+                    if w["relPath"] in exclude_set:
+                        continue
+                    body_lines.append(_format_note_pointer(w, extra_tag=w.get("status", "")))
+                    surfaced.append(w["relPath"])
+                    pointers.append(w)
+
+            if ctx["uncompactedSessions"]:
+                n_uncomp = ctx["uncompactedCount"]
+                label = f"Uncompacted sessions ({n_uncomp})"
+                if ctx["compactionRecommended"]:
+                    label += f" — {ctx['compactionMessage']}"
+                body_lines.append(label + ":")
+                for s in ctx["uncompactedSessions"][-3:]:
+                    if s["relPath"] in exclude_set:
+                        continue
+                    body_lines.append(_format_note_pointer(s))
+                    surfaced.append(s["relPath"])
+                    pointers.append(s)
+
+            if ctx["acceptedDecisions"]:
+                body_lines.append("Accepted decisions:")
+                for d in ctx["acceptedDecisions"][:3]:
+                    if d["relPath"] in exclude_set:
+                        continue
+                    body_lines.append(_format_note_pointer(d))
+                    surfaced.append(d["relPath"])
+                    pointers.append(d)
+
+            related_all = [*ctx["relatedTopics"], *ctx["relatedSyntheses"]]
+            if related_all:
+                body_lines.append("Related topics & syntheses:")
+                for r in related_all[:limit]:
+                    if r["relPath"] in exclude_set:
+                        continue
+                    note_copy = dict(r)
+                    note_copy.setdefault("type", "synthesis" if r["relPath"].startswith("syntheses/") else "topic")
+                    body_lines.append(_format_note_pointer(note_copy, extra_tag=f"via {r['via']}"))
+                    surfaced.append(r["relPath"])
+                    pointers.append(note_copy)
+
+            footer = "Pointers only — read full notes on demand or run `wiki-recall` / `wiki-query`."
+            markdown = _join_with_budget(header, body_lines, footer, max_chars)
+        else:
+            avail_projects = ctx.get("availableProjects") or []
+            avail_domains = ctx.get("availableDomains") or {}
+            if not avail_projects and not avail_domains:
+                markdown = ""
+            else:
+                header = f"[Wiki Context] Vault: `{wiki_dir}` (no tracked project hub for `{ctx['cwd']}`)."
+                if avail_projects:
+                    slugs = ", ".join(f"`{p['slug']}`" for p in avail_projects[:10])
+                    body_lines.append(f"- Projects: {slugs}")
+                if avail_domains:
+                    doms = ", ".join(f"`{k}` ({v})" for k, v in list(avail_domains.items())[:10])
+                    body_lines.append(f"- Topic domains: {doms}")
+                footer = "Read `index.md` or run `wiki-recall` / `wiki-query` for details."
+                markdown = _join_with_budget(header, body_lines, footer, max_chars)
+
+        return {
+            "wikiDir": str(wiki_dir),
+            "vaultExists": True,
+            "mode": "session",
+            "query": "",
+            "projectSlug": project_slug,
+            "projectHubExists": ctx["projectHubExists"],
+            "matches": pointers,
+            "neighbors": [],
+            "surfacedPaths": list(dict.fromkeys(surfaced)),
+            "markdown": markdown,
+        }
+
+    # Mode 2: Query / prompt-conditioned surfacing (single vault pass + 1-hop graph expansion)
+    if prompt_mode and not extract_query_terms(query, prompt_mode=True):
+        return {
+            "wikiDir": str(wiki_dir),
+            "vaultExists": True,
+            "mode": "query",
+            "query": query,
+            "queryTerms": [],
+            "projectSlug": "",
+            "projectHubExists": False,
+            "matches": [],
+            "neighbors": [],
+            "surfacedPaths": [],
+            "markdown": "",
+        }
+
+    project_slug = ""
+    hub_rel = ""
+    hub_exists = False
+    if _precomputed_ctx is not None:
+        hub_exists = bool(_precomputed_ctx.get("projectHubExists"))
+        project_slug = str(_precomputed_ctx.get("projectSlug", "")) if hub_exists else ""
+        hub_rel = str(_precomputed_ctx.get("projectHubRelPath", "")) if hub_exists else ""
+    else:
+        if project_override:
+            cand_slug = slugify(project_override)
+            cand_rel = f"projects/{cand_slug}/{cand_slug}.md"
+            if (wiki_dir / cand_rel).is_file():
+                project_slug, hub_rel, hub_exists = cand_slug, cand_rel, True
+        else:
+            target_cwd = expand_path(cwd) if cwd else Path.cwd().resolve()
+            _, is_git_repo, worktree_root, canonical_root = get_canonical_repo_root(target_cwd)
+            if is_git_repo:
+                rem = run_git(["remote", "get-url", "origin"], worktree_root)
+                remote = rem["stdout"] if rem["ok"] else ""
+                cand_slug = resolve_project_slug(wiki_dir, canonical_root, remote)
+                cand_rel = f"projects/{cand_slug}/{cand_slug}.md"
+                if (wiki_dir / cand_rel).is_file():
+                    project_slug, hub_rel, hub_exists = cand_slug, cand_rel, True
+
+    docs, nodes, outbound, inbound = _load_searchable_docs(
+        wiki_dir, scope=scope, build_graph=(hops >= 1 or hub_exists)
+    )
+
+    boost_paths: set[str] = set()
+    if hub_exists:
+        boost_paths.add(hub_rel)
+        boost_paths.update(outbound.get(hub_rel, ()))
+        boost_paths.update(inbound.get(hub_rel, ()))
+
+    effective_min = min_score if min_score > 0 else (DEFAULT_HOOK_CONFIG["minScore"] if prompt_mode else 0.0)
+    query_terms, scored = _score_documents(
+        docs,
+        query,
+        include_compacted=not prompt_mode,
+        exclude=exclude_set,
+        boost_project=project_slug or None,
+        boost_paths=boost_paths,
+        prompt_mode=prompt_mode,
+        min_score=effective_min,
+    )
+
+    direct_matches: list[dict[str, Any]] = []
+    for item in scored[:limit]:
+        d = item["doc"]
+        direct_matches.append(
+            {
+                "relPath": d["relPath"],
+                "type": d["type"],
+                "project": d["project"],
+                "title": d["title"],
+                "summary": d["summary"],
+                "domain": d["domain"],
+                "status": d["status"],
+                "kind": d["kind"],
+                "tags": d["tags"],
+                "updated": d["updated"],
+                "score": item["score"],
+                "matchedTerms": item["matchedTerms"],
+            }
+        )
+
+    neighbors: list[dict[str, Any]] = []
+    if hops >= 1 and direct_matches:
+        direct_paths = {m["relPath"] for m in direct_matches}
+        neighbor_scores: dict[str, tuple[float, str]] = {}
+
+        for seed in direct_matches[:3]:
+            seed_rel = seed["relPath"]
+            seed_score = float(seed["score"])
+            for target_rel in outbound.get(seed_rel, ()):
+                if target_rel in direct_paths or target_rel in exclude_set:
+                    continue
+                node = nodes.get(target_rel)
+                if not node or node["type"] not in {"topic", "synthesis", "decision", "work", "project"}:
+                    continue
+                if node["type"] == "work" and node["status"] in {"done", "archived"}:
+                    continue
+                if node["type"] == "decision" and node["status"] == "superseded":
+                    continue
+                cand_score = round(seed_score * 0.45 * _type_weight(node), 3)
+                prev = neighbor_scores.get(target_rel)
+                if prev is None:
+                    neighbor_scores[target_rel] = (cand_score, f"linked from {seed_rel}")
+                else:
+                    neighbor_scores[target_rel] = (round(prev[0] + cand_score * 0.5, 3), prev[1])
+
+            for src_rel in inbound.get(seed_rel, ()):
+                if src_rel in direct_paths or src_rel in exclude_set:
+                    continue
+                node = nodes.get(src_rel)
+                if not node or node["type"] not in {"topic", "synthesis", "decision", "work"}:
+                    continue
+                if node["type"] == "work" and node["status"] in {"done", "archived"}:
+                    continue
+                if node["type"] == "decision" and node["status"] == "superseded":
+                    continue
+                cand_score = round(seed_score * 0.35 * _type_weight(node), 3)
+                prev = neighbor_scores.get(src_rel)
+                if prev is None:
+                    neighbor_scores[src_rel] = (cand_score, f"links to {seed_rel}")
+                else:
+                    neighbor_scores[src_rel] = (round(prev[0] + cand_score * 0.5, 3), prev[1])
+
+        ranked_neighbors = sorted(neighbor_scores.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        max_neighbors = min(2 if prompt_mode else 4, max(1, limit // 2))
+        for rel, (n_score, via) in ranked_neighbors[:max_neighbors]:
+            node = nodes[rel]
+            neighbors.append(
                 {
                     "relPath": rel,
-                    "type": t,
-                    "title": data.get("title") or full.stem,
-                    "summary": data.get("summary", ""),
-                    "hits": hits,
+                    "type": node["type"],
+                    "project": node["project"],
+                    "title": node["title"],
+                    "summary": node["summary"],
+                    "domain": node["domain"],
+                    "status": node["status"],
+                    "kind": node["kind"],
+                    "tags": node["tags"],
+                    "updated": node["updated"],
+                    "score": n_score,
+                    "via": via,
                 }
             )
-            if len(matches) >= limit:
-                break
 
-    return {"wikiDir": str(wiki_dir), "query": query, "count": len(matches), "matches": matches}
+    surfaced = [m["relPath"] for m in direct_matches] + [n["relPath"] for n in neighbors]
+    markdown = ""
+    if direct_matches:
+        header = f"[Wiki Context] Vault: `{wiki_dir}` | Relevant notes:"
+        body_lines = [_format_note_pointer(m) for m in direct_matches]
+        if neighbors:
+            body_lines.append("Connected via wikilinks:")
+            for n in neighbors:
+                body_lines.append(_format_note_pointer(n, extra_tag=n["via"]))
+        footer = "Pointers only — read full notes on demand if relevant."
+        markdown = _join_with_budget(header, body_lines, footer, max_chars)
+
+    return {
+        "wikiDir": str(wiki_dir),
+        "vaultExists": True,
+        "mode": "query",
+        "query": query,
+        "queryTerms": query_terms,
+        "projectSlug": project_slug,
+        "projectHubExists": hub_exists,
+        "matches": direct_matches,
+        "neighbors": neighbors,
+        "surfacedPaths": list(dict.fromkeys(surfaced)),
+        "markdown": markdown,
+    }
 
 
 def find_backlinks(target: str, vault_dir: str | None = None) -> dict[str, Any]:
@@ -1666,6 +2626,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--cwd", default=None, help="Target working directory (default: cwd)")
     p_ctx.add_argument("--project", default=None, help="Explicit project slug override")
     p_ctx.add_argument("--compact-threshold", type=int, default=None, help="Uncompacted session nudge threshold")
+    p_ctx.add_argument("--query", default="", help="Optional task/question to surface relevant notes alongside project context")
 
     p_new = sub.add_parser("new", help="Scaffold a new note with canonical frontmatter")
     add_common(p_new)
@@ -1702,13 +2663,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--sort", choices=["updated", "name", "mtime"], default="updated")
     p_list.add_argument("--limit", type=int, default=None)
 
-    p_search = sub.add_parser("search", help="Search wiki and/or raw notes")
+    p_search = sub.add_parser("search", help="Ranked multi-term search across wiki and/or raw notes")
     add_common(p_search)
     p_search.add_argument("query", nargs="+")
     p_search.add_argument("--scope", choices=["all", "wiki", "raw"], default="all")
     p_search.add_argument("--type", dest="note_type", default=None)
     p_search.add_argument("--project", default=None)
+    p_search.add_argument("--domain", default=None)
+    p_search.add_argument("--tag", default=None)
+    p_search.add_argument("--exclude-compacted", action="store_true", help="Exclude compacted session logs")
     p_search.add_argument("--limit", type=int, default=30)
+
+    p_surf = sub.add_parser(
+        "surface",
+        aliases=["relevant"],
+        help="Build a ranked, graph-aware pointer pack for a repo/session or query",
+    )
+    add_common(p_surf)
+    p_surf.add_argument("query", nargs="*", help="Optional task or question; omit for session/repo startup pointers")
+    p_surf.add_argument("--cwd", default=None, help="Target working directory (default: cwd)")
+    p_surf.add_argument("--project", default=None, help="Explicit project slug override")
+    p_surf.add_argument("--scope", choices=["wiki", "all", "raw"], default="wiki")
+    p_surf.add_argument("--limit", type=int, default=6)
+    p_surf.add_argument("--hops", type=int, default=1, help="Wikilink graph expansion depth (0 or 1)")
+    p_surf.add_argument("--min-score", type=float, default=0.0)
+    p_surf.add_argument("--exclude", action="append", default=[], help="Vault-relative path to omit (repeatable)")
+    p_surf.add_argument("--prompt-mode", action="store_true", help="Apply high-precision gating for free-form prompts")
+    p_surf.add_argument("--max-chars", type=int, default=2000, help="Character budget for markdown output")
+    p_surf.add_argument("--format", dest="out_format", choices=["json", "markdown"], default="json")
 
     p_back = sub.add_parser("backlinks", help="Find incoming wikilinks to a target note")
     add_common(p_back)
@@ -1760,6 +2742,7 @@ def main(argv: list[str] | None = None) -> int:
                 vault_dir=args.vault,
                 project_override=args.project,
                 compact_threshold=args.compact_threshold,
+                query=args.query,
             )
         elif args.command == "new":
             result = create_note(
@@ -1805,8 +2788,29 @@ def main(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 note_type=args.note_type,
                 project=args.project,
+                domain=args.domain,
+                tag=args.tag,
+                include_compacted=not args.exclude_compacted,
                 limit=args.limit,
             )
+        elif args.command in {"surface", "relevant"}:
+            result = surface_context(
+                " ".join(args.query),
+                cwd=args.cwd,
+                vault_dir=args.vault,
+                project_override=args.project,
+                scope=args.scope,
+                limit=args.limit,
+                hops=args.hops,
+                min_score=args.min_score,
+                exclude=args.exclude,
+                prompt_mode=args.prompt_mode,
+                max_chars=args.max_chars,
+            )
+            if args.out_format == "markdown":
+                if result["markdown"]:
+                    print(result["markdown"])
+                return 0
         elif args.command == "backlinks":
             result = find_backlinks(args.target, vault_dir=args.vault)
         elif args.command == "index":

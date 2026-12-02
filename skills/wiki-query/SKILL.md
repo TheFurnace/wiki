@@ -12,16 +12,19 @@ Answer questions using the compiled knowledge graph without scanning the entire 
 ## Procedure
 
 1. **Locate candidate notes efficiently:**
-   - Start with `index.md` for a high-level map of projects, active work, topics, and syntheses.
-   - Narrow down using deterministic CLI queries:
+   - Start with `surface` for a ranked, graph-aware pointer pack (multi-term BM25F scoring + 1-hop wikilink neighbors):
      ```bash
-     python3 <plugin-root>/scripts/wiki.py search "<query>" --scope wiki
+     python3 <plugin-root>/scripts/wiki.py surface "<question or keywords>" --format markdown
+     ```
+   - Or narrow down with ranked `search` / frontmatter `list` queries (or scan `index.md` for a full vault map):
+     ```bash
+     python3 <plugin-root>/scripts/wiki.py search "<keywords>" --scope wiki --exclude-compacted
      python3 <plugin-root>/scripts/wiki.py list --type topic --domain "<domain>"
      python3 <plugin-root>/scripts/wiki.py list --type decision --project "<slug>"
      ```
 2. **Traverse the graph selectively:**
-   - Read the most relevant notes and follow their `[[wikilinks]]`.
-   - Use `wiki.py backlinks <target>` to uncover related work items, decisions, or projects referencing a concept.
+   - Read only the most relevant notes (progressive disclosure from surfaced pointers) and follow their `[[wikilinks]]`.
+   - Use `wiki.py backlinks <target>` to uncover additional work items, decisions, or projects referencing a concept.
    - Search `raw/` (`wiki.py search "<query>" --scope raw`) if you need primary source verification or deeper detail.
 3. **Synthesize a grounded answer:**
    - Answer clearly and concisely, citing supporting wiki notes via `[[wikilinks]]` (or clickable file paths in chat).
