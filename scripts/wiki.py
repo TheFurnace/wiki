@@ -90,6 +90,7 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
 
 DEFAULT_COMPACT_THRESHOLD = 5
 LOCK_STALE_SECONDS = 120.0
+PROJECT_CONFIG_REL = Path(".agents") / "wiki.json"
 
 
 # ---------------------------------------------------------------------------
@@ -126,9 +127,11 @@ def slugify(text: str) -> str:
     return cleaned or "untitled"
 
 
-def get_config_path() -> Path:
-    if os.environ.get("WIKI_CONFIG"):
-        return expand_path(os.environ["WIKI_CONFIG"])
+def get_primary_config_path() -> Path:
+    return Path.home() / ".agents" / "wiki.json"
+
+
+def _legacy_config_path() -> Path:
     if os.name == "nt" and os.environ.get("APPDATA"):
         return Path(os.environ["APPDATA"]) / "wiki" / "config.json"
     xdg = os.environ.get("XDG_CONFIG_HOME")
@@ -136,57 +139,256 @@ def get_config_path() -> Path:
     return base / "wiki" / "config.json"
 
 
-def load_config() -> dict[str, Any]:
-    cfg_path = get_config_path()
-    if not cfg_path.is_file():
+def get_config_path() -> Path:
+    if os.environ.get("WIKI_CONFIG"):
+        return expand_path(os.environ["WIKI_CONFIG"])
+    primary = get_primary_config_path()
+    if primary.is_file():
+        return primary
+    legacy = _legacy_config_path()
+    if legacy.is_file():
+        return legacy
+    return primary
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
         return {}
     try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
 
-def resolve_wiki_dir(explicit: str | None = None) -> Path:
-    if explicit:
-        return expand_path(explicit)
+def load_config() -> dict[str, Any]:
+    return _read_json_dict(get_config_path())
+
+
+def _resolve_vault_value(raw: str, base_dir: Path | None = None) -> Path:
+    expanded = os.path.expanduser(str(raw).strip())
+    p = Path(expanded)
+    if p.is_absolute() or base_dir is None:
+        return p.resolve()
+    return (base_dir / p).resolve()
+
+
+def _path_is_within(child: Path, parent: Path) -> bool:
+    c = child.resolve()
+    p = parent.resolve()
+    if os.name == "nt":
+        c = Path(str(c).lower())
+        p = Path(str(p).lower())
+    try:
+        c.relative_to(p)
+        return True
+    except ValueError:
+        return False
+
+
+def _find_project_config(
+    target_cwd: Path,
+    global_cfg_path: Path,
+    canonical_root: Path | None = None,
+) -> Path | None:
+    skip_paths = {get_primary_config_path().resolve(), global_cfg_path.resolve()}
+
+    def _walk_up(start: Path) -> Path | None:
+        cur = start.resolve()
+        if cur.is_file():
+            cur = cur.parent
+        for directory in (cur, *cur.parents):
+            cand = directory / PROJECT_CONFIG_REL
+            if cand.is_file():
+                try:
+                    resolved = cand.resolve()
+                except OSError:
+                    continue
+                if resolved in skip_paths:
+                    continue
+                return resolved
+        return None
+
+    found = _walk_up(target_cwd)
+    if found is not None:
+        return found
+    if canonical_root is not None and canonical_root.resolve() != target_cwd.resolve():
+        return _walk_up(canonical_root)
+    return None
+
+
+def _normalize_override_entry(raw_entry: Any) -> dict[str, Any] | None:
+    if isinstance(raw_entry, str) and raw_entry.strip():
+        return {"vaultDir": raw_entry.strip()}
+    if isinstance(raw_entry, dict):
+        return raw_entry
+    return None
+
+
+def _match_global_override(
+    global_cfg: dict[str, Any],
+    target_cwd: Path,
+    canonical_root: Path | None = None,
+) -> tuple[str | None, Path | None, dict[str, Any]]:
+    raw_overrides = global_cfg.get("overrides")
+    if not isinstance(raw_overrides, dict) or not raw_overrides:
+        return None, None, {}
+
+    candidates: list[tuple[int, Path]] = [(1, target_cwd.resolve())]
+    if canonical_root is not None and canonical_root.resolve() != target_cwd.resolve():
+        candidates.append((0, canonical_root.resolve()))
+
+    best_rank: tuple[int, int, int] | None = None
+    best_result: tuple[str, Path, dict[str, Any]] | None = None
+
+    for raw_key, raw_entry in raw_overrides.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            continue
+        entry = _normalize_override_entry(raw_entry)
+        if entry is None:
+            continue
+        rule_path = expand_path(raw_key)
+        for cand_priority, cand_path in candidates:
+            if _path_is_within(cand_path, rule_path):
+                rank = (len(rule_path.parts), len(str(rule_path)), cand_priority)
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_result = (raw_key, rule_path, entry)
+
+    if best_result is None:
+        return None, None, {}
+    return best_result
+
+
+def _merge_hook_config(base: dict[str, Any], raw: Any) -> dict[str, Any]:
+    merged = dict(base)
+    if not isinstance(raw, dict):
+        return merged
+    for key in ("enabled", "sessionStart", "preInvocation"):
+        if isinstance(raw.get(key), bool):
+            merged[key] = raw[key]
+    if isinstance(raw.get("maxItems"), int) and not isinstance(raw.get("maxItems"), bool) and raw["maxItems"] > 0:
+        merged["maxItems"] = raw["maxItems"]
+    if (
+        isinstance(raw.get("minScore"), (int, float))
+        and not isinstance(raw.get("minScore"), bool)
+        and raw["minScore"] >= 0
+    ):
+        merged["minScore"] = float(raw["minScore"])
+    if isinstance(raw.get("maxChars"), int) and not isinstance(raw.get("maxChars"), bool) and raw["maxChars"] >= 200:
+        merged["maxChars"] = raw["maxChars"]
+    return merged
+
+
+def _apply_config_layer(
+    state: dict[str, Any],
+    layer: dict[str, Any],
+    *,
+    source: str,
+    base_dir: Path | None,
+) -> None:
+    if isinstance(layer.get("vaultDir"), str) and layer["vaultDir"].strip():
+        state["wikiDir"] = _resolve_vault_value(layer["vaultDir"], base_dir=base_dir)
+        state["wikiDirSource"] = source
+    if (
+        isinstance(layer.get("compactThreshold"), int)
+        and not isinstance(layer.get("compactThreshold"), bool)
+        and layer["compactThreshold"] > 0
+    ):
+        state["compactThreshold"] = int(layer["compactThreshold"])
+    if isinstance(layer.get("autoCommit"), bool):
+        state["autoCommit"] = layer["autoCommit"]
+    if "hooks" in layer:
+        state["hooks"] = _merge_hook_config(state["hooks"], layer.get("hooks"))
+
+
+def resolve_effective_config(
+    explicit_vault: str | None = None,
+    cwd: str | Path | None = None,
+) -> dict[str, Any]:
+    target_cwd = expand_path(cwd) if cwd else Path.cwd().resolve()
+    cfg_path = get_config_path()
+    global_cfg = _read_json_dict(cfg_path)
+
+    state: dict[str, Any] = {
+        "wikiDir": (Path.home() / "wiki").resolve(),
+        "wikiDirSource": "default",
+        "cwd": target_cwd,
+        "configPath": cfg_path,
+        "configExists": cfg_path.is_file(),
+        "projectConfigPath": None,
+        "matchedOverride": None,
+        "compactThreshold": DEFAULT_COMPACT_THRESHOLD,
+        "autoCommit": False,
+        "hooks": dict(DEFAULT_HOOK_CONFIG),
+    }
+
+    # Layer 1: Global user config top-level
+    if global_cfg:
+        _apply_config_layer(state, global_cfg, source="global-config", base_dir=cfg_path.parent)
+
+    # Resolve canonical repo root only when needed (to let git worktrees inherit overrides/project configs)
+    has_global_overrides = isinstance(global_cfg.get("overrides"), dict) and bool(global_cfg.get("overrides"))
+    local_cfg_direct = _find_project_config(target_cwd, cfg_path, canonical_root=None)
+    canonical_root: Path | None = None
+    if target_cwd.exists() and (local_cfg_direct is None or has_global_overrides):
+        _, is_git_repo, worktree_root, canon = get_canonical_repo_root(target_cwd)
+        if is_git_repo and canon != worktree_root:
+            canonical_root = canon
+
+    # Layer 2: Global user config `overrides` (most specific matching directory / canonical repo root)
+    matched_key, matched_root, override_entry = _match_global_override(
+        global_cfg, target_cwd, canonical_root=canonical_root
+    )
+    if matched_key is not None:
+        state["matchedOverride"] = matched_key
+        _apply_config_layer(state, override_entry, source="global-override", base_dir=matched_root)
+
+    # Layer 3: Project-local `.agents/wiki.json` (nearest ancestor from cwd, else canonical repo root)
+    project_cfg_path = local_cfg_direct or _find_project_config(
+        target_cwd, cfg_path, canonical_root=canonical_root
+    )
+    if project_cfg_path is not None:
+        state["projectConfigPath"] = project_cfg_path
+        project_cfg = _read_json_dict(project_cfg_path)
+        if project_cfg:
+            _apply_config_layer(
+                state,
+                project_cfg,
+                source="project-config",
+                base_dir=project_cfg_path.parent.parent,
+            )
+
+    # Layer 4: Environment variable WIKI_DIR
     if os.environ.get("WIKI_DIR"):
-        return expand_path(os.environ["WIKI_DIR"])
-    cfg = load_config()
-    if cfg.get("vaultDir"):
-        return expand_path(str(cfg["vaultDir"]))
-    return (Path.home() / "wiki").resolve()
+        state["wikiDir"] = expand_path(os.environ["WIKI_DIR"])
+        state["wikiDirSource"] = "env"
+
+    # Layer 5: Explicit CLI --vault flag
+    if explicit_vault:
+        state["wikiDir"] = expand_path(explicit_vault)
+        state["wikiDirSource"] = "cli"
+
+    state["isOverridden"] = state["wikiDirSource"] in {"project-config", "global-override"}
+    return state
 
 
-def resolve_compact_threshold(explicit: int | None = None) -> int:
+def resolve_wiki_dir(explicit: str | None = None, cwd: str | Path | None = None) -> Path:
+    return resolve_effective_config(explicit_vault=explicit, cwd=cwd)["wikiDir"]
+
+
+def resolve_compact_threshold(explicit: int | None = None, cwd: str | Path | None = None) -> int:
     if explicit is not None:
         return max(1, int(explicit))
-    cfg = load_config()
-    if isinstance(cfg.get("compactThreshold"), int) and cfg["compactThreshold"] > 0:
-        return int(cfg["compactThreshold"])
-    return DEFAULT_COMPACT_THRESHOLD
+    return int(resolve_effective_config(cwd=cwd)["compactThreshold"])
 
 
-def resolve_auto_commit() -> bool:
-    cfg = load_config()
-    return bool(cfg.get("autoCommit", False))
+def resolve_auto_commit(cwd: str | Path | None = None) -> bool:
+    return bool(resolve_effective_config(cwd=cwd)["autoCommit"])
 
 
-def resolve_hook_config() -> dict[str, Any]:
-    cfg = load_config()
-    raw = cfg.get("hooks")
-    merged = dict(DEFAULT_HOOK_CONFIG)
-    if isinstance(raw, dict):
-        for key in ("enabled", "sessionStart", "preInvocation"):
-            if isinstance(raw.get(key), bool):
-                merged[key] = raw[key]
-        if isinstance(raw.get("maxItems"), int) and raw["maxItems"] > 0:
-            merged["maxItems"] = raw["maxItems"]
-        if isinstance(raw.get("minScore"), (int, float)) and raw["minScore"] >= 0:
-            merged["minScore"] = float(raw["minScore"])
-        if isinstance(raw.get("maxChars"), int) and raw["maxChars"] >= 200:
-            merged["maxChars"] = raw["maxChars"]
-    return merged
+def resolve_hook_config(cwd: str | Path | None = None) -> dict[str, Any]:
+    return dict(resolve_effective_config(cwd=cwd)["hooks"])
 
 
 @contextlib.contextmanager
@@ -625,8 +827,8 @@ def build_vault_agents_md() -> str:
     )
 
 
-def init_vault(vault_dir: str | None = None, init_git: bool = False) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+def init_vault(vault_dir: str | None = None, init_git: bool = False, cwd: str | None = None) -> dict[str, Any]:
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     created: list[str] = []
 
     for sub in [*RAW_DIRS, *TOP_CONTENT_DIRS, "views", "_templates", ".obsidian"]:
@@ -725,9 +927,10 @@ def init_vault(vault_dir: str | None = None, init_git: bool = False) -> dict[str
     return {"wikiDir": str(wiki_dir), "created": created, "gitStatus": git_status}
 
 
-def get_vault_info(vault_dir: str | None = None) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
-    cfg_path = get_config_path()
+def get_vault_info(vault_dir: str | None = None, cwd: str | None = None) -> dict[str, Any]:
+    eff = resolve_effective_config(explicit_vault=vault_dir, cwd=cwd)
+    wiki_dir = eff["wikiDir"]
+    cfg_path = eff["configPath"]
     vault_exists = wiki_dir.is_dir()
 
     counts = {
@@ -753,11 +956,17 @@ def get_vault_info(vault_dir: str | None = None) -> dict[str, Any]:
 
     return {
         "wikiDir": str(wiki_dir),
+        "wikiDirSource": eff["wikiDirSource"],
+        "isOverridden": eff["isOverridden"],
+        "cwd": str(eff["cwd"]),
         "configPath": str(cfg_path),
-        "configExists": cfg_path.is_file(),
+        "configExists": eff["configExists"],
+        "projectConfigPath": str(eff["projectConfigPath"]) if eff["projectConfigPath"] else None,
+        "matchedOverride": eff["matchedOverride"],
         "vaultExists": vault_exists,
-        "compactThreshold": resolve_compact_threshold(),
-        "autoCommit": resolve_auto_commit(),
+        "compactThreshold": eff["compactThreshold"],
+        "autoCommit": eff["autoCommit"],
+        "hooks": eff["hooks"],
         "isGitRepo": (wiki_dir / ".git").exists(),
         "counts": counts,
     }
@@ -767,11 +976,12 @@ def sync_assets(
     vault_dir: str | None = None,
     scope: str = "all",
     dry_run: bool = False,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
     if scope not in {"all", "views", "templates"}:
         raise ValueError(f"Invalid --scope '{scope}'. Expected one of: all, views, templates")
 
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     pairs: list[tuple[Path, str]] = []
     if scope in {"all", "views"} and VIEWS_DIR.is_dir():
         for src in sorted(VIEWS_DIR.glob("*.base")):
@@ -822,8 +1032,9 @@ def list_notes(
     domain: str | None = None,
     sort_by: str = "updated",
     limit: int | None = None,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     notes: list[dict[str, Any]] = []
 
     compacted_filter: bool | None = None
@@ -962,8 +1173,9 @@ def get_context(
     query: str = "",
 ) -> dict[str, Any]:
     target_cwd = expand_path(cwd) if cwd else Path.cwd().resolve()
-    wiki_dir = resolve_wiki_dir(vault_dir)
-    threshold = resolve_compact_threshold(compact_threshold)
+    eff = resolve_effective_config(explicit_vault=vault_dir, cwd=target_cwd)
+    wiki_dir = eff["wikiDir"]
+    threshold = max(1, int(compact_threshold)) if compact_threshold is not None else int(eff["compactThreshold"])
 
     git_available, is_git_repo, worktree_root, canonical_root = get_canonical_repo_root(target_cwd)
     branch = ""
@@ -1109,6 +1321,10 @@ def get_context(
     result: dict[str, Any] = {
         "cwd": str(target_cwd),
         "wikiDir": str(wiki_dir),
+        "wikiDirSource": eff["wikiDirSource"],
+        "isOverridden": eff["isOverridden"],
+        "projectConfigPath": str(eff["projectConfigPath"]) if eff["projectConfigPath"] else None,
+        "matchedOverride": eff["matchedOverride"],
         "gitAvailable": git_available,
         "isGitRepo": is_git_repo,
         "isWorktree": is_git_repo and worktree_root != canonical_root,
@@ -1181,8 +1397,9 @@ def create_note(
     primary_branch: str = "main",
     sources: list[str] | None = None,
     overwrite: bool = False,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     today = today_utc()
     ts = timestamp_utc()
 
@@ -1334,8 +1551,9 @@ def set_fields(
     assignments: list[str],
     vault_dir: str | None = None,
     touch_updated: bool = True,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     updated_files: list[str] = []
 
     parsed_ops: list[tuple[str, str, Any]] = []
@@ -1389,8 +1607,8 @@ def set_fields(
     return {"wikiDir": str(wiki_dir), "updated": updated_files}
 
 
-def rebuild_index(vault_dir: str | None = None) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+def rebuild_index(vault_dir: str | None = None, cwd: str | None = None) -> dict[str, Any]:
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     projects = list_notes(vault_dir=str(wiki_dir), note_type="project", sort_by="name")["notes"]
     active_work = [
         w
@@ -1863,8 +2081,9 @@ def search_wiki(
     tag: str | None = None,
     include_compacted: bool = True,
     limit: int = 30,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     docs, _, _, _ = _load_searchable_docs(wiki_dir, scope=scope, include_meta_for_type=note_type, build_graph=False)
     query_terms, scored = _score_documents(
         docs,
@@ -1954,12 +2173,15 @@ def surface_context(
     max_chars: int = 2000,
     _precomputed_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+    eff = resolve_effective_config(explicit_vault=vault_dir, cwd=cwd)
+    wiki_dir = eff["wikiDir"]
     exclude_set = set(exclude or ())
 
     if not wiki_dir.is_dir():
         return {
             "wikiDir": str(wiki_dir),
+            "wikiDirSource": eff["wikiDirSource"],
+            "isOverridden": eff["isOverridden"],
             "vaultExists": False,
             "mode": "query" if query.strip() else "session",
             "query": query,
@@ -2066,6 +2288,8 @@ def surface_context(
 
         return {
             "wikiDir": str(wiki_dir),
+            "wikiDirSource": eff["wikiDirSource"],
+            "isOverridden": eff["isOverridden"],
             "vaultExists": True,
             "mode": "session",
             "query": "",
@@ -2081,6 +2305,8 @@ def surface_context(
     if prompt_mode and not extract_query_terms(query, prompt_mode=True):
         return {
             "wikiDir": str(wiki_dir),
+            "wikiDirSource": eff["wikiDirSource"],
+            "isOverridden": eff["isOverridden"],
             "vaultExists": True,
             "mode": "query",
             "query": query,
@@ -2236,6 +2462,8 @@ def surface_context(
 
     return {
         "wikiDir": str(wiki_dir),
+        "wikiDirSource": eff["wikiDirSource"],
+        "isOverridden": eff["isOverridden"],
         "vaultExists": True,
         "mode": "query",
         "query": query,
@@ -2249,8 +2477,8 @@ def surface_context(
     }
 
 
-def find_backlinks(target: str, vault_dir: str | None = None) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
+def find_backlinks(target: str, vault_dir: str | None = None, cwd: str | None = None) -> dict[str, Any]:
+    wiki_dir = resolve_wiki_dir(vault_dir, cwd=cwd)
     v_idx = VaultIndex(wiki_dir)
     resolved_targets = v_idx.resolve(target)
     canonical = {
@@ -2336,9 +2564,14 @@ def validate_base_view_text(text: str, rel_path: str) -> list[dict[str, Any]]:
     return issues
 
 
-def lint_vault(vault_dir: str | None = None, compact_threshold: int | None = None) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
-    threshold = resolve_compact_threshold(compact_threshold)
+def lint_vault(
+    vault_dir: str | None = None,
+    compact_threshold: int | None = None,
+    cwd: str | None = None,
+) -> dict[str, Any]:
+    eff = resolve_effective_config(explicit_vault=vault_dir, cwd=cwd)
+    wiki_dir = eff["wikiDir"]
+    threshold = max(1, int(compact_threshold)) if compact_threshold is not None else int(eff["compactThreshold"])
     v_idx = VaultIndex(wiki_dir)
 
     broken_links: list[dict[str, str]] = []
@@ -2501,9 +2734,11 @@ def commit_files(
     message: str,
     vault_dir: str | None = None,
     force: bool = False,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
-    wiki_dir = resolve_wiki_dir(vault_dir)
-    if not force and not resolve_auto_commit():
+    eff = resolve_effective_config(explicit_vault=vault_dir, cwd=cwd)
+    wiki_dir = eff["wikiDir"]
+    if not force and not eff["autoCommit"]:
         return {"wikiDir": str(wiki_dir), "committed": False, "reason": "auto-commit-disabled"}
     if not (wiki_dir / ".git").exists():
         return {"wikiDir": str(wiki_dir), "committed": False, "reason": "not-a-git-repo"}
@@ -2600,11 +2835,15 @@ def build_parser() -> argparse.ArgumentParser:
         prog="wiki.py",
         description="Portable Obsidian LLM Wiki CLI (Python 3 stdlib only).",
     )
+    parser.add_argument("--vault", dest="vault", default=None, help="Vault directory (overrides WIKI_DIR / overrides / config)")
+    parser.add_argument("--cwd", default=None, help="Target working directory for project override & repo resolution (default: cwd)")
+    parser.add_argument("--json", action="store_true", help="Output JSON (default is JSON)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def add_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--vault", dest="vault", default=None, help="Vault directory (overrides WIKI_DIR / config)")
-        p.add_argument("--json", action="store_true", help="Output JSON (default is JSON)")
+        p.add_argument("--vault", dest="vault", default=argparse.SUPPRESS, help="Vault directory (overrides WIKI_DIR / overrides / config)")
+        p.add_argument("--cwd", default=argparse.SUPPRESS, help="Target working directory for project override & repo resolution (default: cwd)")
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON (default is JSON)")
 
     p_init = sub.add_parser("init", help="Initialize an Obsidian-ready wiki vault")
     add_common(p_init)
@@ -2623,7 +2862,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ctx = sub.add_parser("context", help="Gather git/worktree + project recall context")
     add_common(p_ctx)
-    p_ctx.add_argument("--cwd", default=None, help="Target working directory (default: cwd)")
     p_ctx.add_argument("--project", default=None, help="Explicit project slug override")
     p_ctx.add_argument("--compact-threshold", type=int, default=None, help="Uncompacted session nudge threshold")
     p_ctx.add_argument("--query", default="", help="Optional task/question to surface relevant notes alongside project context")
@@ -2681,7 +2919,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common(p_surf)
     p_surf.add_argument("query", nargs="*", help="Optional task or question; omit for session/repo startup pointers")
-    p_surf.add_argument("--cwd", default=None, help="Target working directory (default: cwd)")
     p_surf.add_argument("--project", default=None, help="Explicit project slug override")
     p_surf.add_argument("--scope", choices=["wiki", "all", "raw"], default="wiki")
     p_surf.add_argument("--limit", type=int, default=6)
@@ -2720,7 +2957,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--target", choices=["all", "agy", "codex", "claude", "pi"], default="all")
     p_inst.add_argument("--mode", choices=["link", "copy"], default="link")
     p_inst.add_argument("--dry-run", action="store_true")
-    p_inst.add_argument("--json", action="store_true")
+    p_inst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     return parser
 
@@ -2731,11 +2968,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "init":
-            result = init_vault(vault_dir=args.vault, init_git=args.git)
+            result = init_vault(vault_dir=args.vault, init_git=args.git, cwd=args.cwd)
         elif args.command in {"info", "status"}:
-            result = get_vault_info(vault_dir=args.vault)
+            result = get_vault_info(vault_dir=args.vault, cwd=args.cwd)
         elif args.command == "sync-assets":
-            result = sync_assets(vault_dir=args.vault, scope=args.scope, dry_run=args.dry_run)
+            result = sync_assets(vault_dir=args.vault, scope=args.scope, dry_run=args.dry_run, cwd=args.cwd)
         elif args.command == "context":
             result = get_context(
                 cwd=args.cwd,
@@ -2766,6 +3003,7 @@ def main(argv: list[str] | None = None) -> int:
                 primary_branch=args.primary_branch,
                 sources=args.source,
                 overwrite=args.overwrite,
+                cwd=args.cwd,
             )
         elif args.command == "list":
             result = list_notes(
@@ -2780,6 +3018,7 @@ def main(argv: list[str] | None = None) -> int:
                 domain=args.domain,
                 sort_by=args.sort,
                 limit=args.limit,
+                cwd=args.cwd,
             )
         elif args.command == "search":
             result = search_wiki(
@@ -2792,6 +3031,7 @@ def main(argv: list[str] | None = None) -> int:
                 tag=args.tag,
                 include_compacted=not args.exclude_compacted,
                 limit=args.limit,
+                cwd=args.cwd,
             )
         elif args.command in {"surface", "relevant"}:
             result = surface_context(
@@ -2812,22 +3052,23 @@ def main(argv: list[str] | None = None) -> int:
                     print(result["markdown"])
                 return 0
         elif args.command == "backlinks":
-            result = find_backlinks(args.target, vault_dir=args.vault)
+            result = find_backlinks(args.target, vault_dir=args.vault, cwd=args.cwd)
         elif args.command == "index":
-            result = rebuild_index(vault_dir=args.vault)
+            result = rebuild_index(vault_dir=args.vault, cwd=args.cwd)
         elif args.command == "set-field":
             result = set_fields(
                 args.files,
                 args.assignments,
                 vault_dir=args.vault,
                 touch_updated=not args.no_touch,
+                cwd=args.cwd,
             )
         elif args.command == "lint":
-            result = lint_vault(vault_dir=args.vault, compact_threshold=args.compact_threshold)
+            result = lint_vault(vault_dir=args.vault, compact_threshold=args.compact_threshold, cwd=args.cwd)
             print(json.dumps(result, indent=2))
             return 1 if args.strict and result["totalIssues"] > 0 else 0
         elif args.command == "commit":
-            result = commit_files(args.files, args.message, vault_dir=args.vault, force=args.force)
+            result = commit_files(args.files, args.message, vault_dir=args.vault, force=args.force, cwd=args.cwd)
         elif args.command == "install":
             result = install_harness(target=args.target, mode=args.mode, dry_run=args.dry_run)
         else:

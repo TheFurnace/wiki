@@ -23,6 +23,7 @@ Hand off session progress safely without bloating shared documents or colliding 
    python3 <plugin-root>/scripts/wiki.py context
    ```
    - If the Project Hub does not exist yet, initialize a neutral hub first with `wiki.py new project ...` so the project folder exists.
+   - If running commands from outside the target project directory, pass `--cwd <project-dir>` (or `--vault <wikiDir>`) on each `wiki.py` call so project-level wiki overrides apply consistently.
 
 2. **Write the immutable session checkpoint:**
    ```bash

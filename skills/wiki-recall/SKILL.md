@@ -17,8 +17,8 @@ Recover durable project context and recent parallel-agent progress with a bounde
    # Or when recalling for a specific goal/task:
    python3 <plugin-root>/scripts/wiki.py context --query "<short task description>"
    ```
-   - `context` resolves parallel `git worktree`s to the same canonical project slug via `git rev-parse --git-common-dir`.
-   - If the vault directory does not exist yet, initialize it with `python3 <plugin-root>/scripts/wiki.py init` (or ask the user if they prefer a custom `WIKI_DIR`).
+   - `context` resolves parallel `git worktree`s to the same canonical project slug via `git rev-parse --git-common-dir` and automatically applies any project-level wiki root override (`.agents/wiki.json` or `~/.agents/wiki.json` `overrides`). Pass `--cwd <project-dir>` when recalling from outside the target project.
+   - If the resolved vault directory does not exist yet, initialize it with `python3 <plugin-root>/scripts/wiki.py init` (passing `--cwd <project-dir>` if outside the repo, or ask the user if they prefer a custom `WIKI_DIR` / override).
    - If not inside a git repo (or no project hub matches), `context` returns `availableProjects` and `availableDomains`—present the options or ask the user which project slug to recall (or run `wiki.py surface "<goal>" --format markdown` to pull cross-project topics) rather than guessing.
 
 2. **Handle an existing Project Hub (`projectHubExists: true`):**

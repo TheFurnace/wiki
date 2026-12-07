@@ -40,7 +40,7 @@ Use this mid-session whenever you discover a reusable insight, tool gotcha, or p
 Use this when adding articles, specs, docs, transcripts, or reference captures to the vault.
 
 1. **Resolve the vault path & preserve ground truth in `raw/`:**
-   - First resolve `<vaultDir>` via `python3 <plugin-root>/scripts/wiki.py info` (or `$WIKI_DIR` / `~/.config/wiki/config.json`) rather than assuming `~/wiki`.
+   - First resolve `<vaultDir>` via `python3 <plugin-root>/scripts/wiki.py info` (from the project directory or with `--cwd <project-dir>`) rather than assuming `~/wiki`; this honors `$WIKI_DIR`, project-local `.agents/wiki.json`, and `~/.agents/wiki.json` (including `overrides`, with legacy `~/.config/wiki/config.json` fallback).
    - Place external references, specs, or articles in `<vaultDir>/raw/sources/<kebab-case-name>.<ext>`.
    - Place bulky terminal dumps, traces, or test outputs in `<vaultDir>/raw/captures/<YYYY-MM-DD>-<name>.<ext>`.
    - Place images or attachments in `<vaultDir>/raw/assets/`.

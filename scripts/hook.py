@@ -113,23 +113,25 @@ def handle_hook_event(
     state_dir: Path | None = None,
     vault_dir: str | None = None,
 ) -> dict[str, Any]:
-    hook_cfg = wiki.resolve_hook_config()
-    if not hook_cfg.get("enabled", True):
-        return {}
-
     event = str(payload.get("hookEventName", "")).strip()
     if event not in {"SessionStart", "PreInvocation"}:
         return {}
 
-    resolved_vault = wiki.resolve_wiki_dir(vault_dir)
+    cwd = _resolve_cwd(payload)
+    eff = wiki.resolve_effective_config(explicit_vault=vault_dir, cwd=cwd)
+    hook_cfg = eff["hooks"]
+    if not hook_cfg.get("enabled", True):
+        return {}
+
+    resolved_vault = eff["wikiDir"]
     if not resolved_vault.is_dir():
         return {}
 
     s_dir = state_dir or _default_state_dir()
     conv_id = _safe_conv_id(str(payload.get("conversationId", "")))
-    state_path = s_dir / f"{conv_id}.json"
+    vault_hash = hashlib.sha256(str(resolved_vault).encode("utf-8")).hexdigest()[:12]
+    state_path = s_dir / f"{conv_id}--{vault_hash}.json"
     state = _load_state(state_path)
-    cwd = _resolve_cwd(payload)
 
     if event == "SessionStart":
         if not hook_cfg.get("sessionStart", True):

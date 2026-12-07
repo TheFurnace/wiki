@@ -80,8 +80,8 @@ python3 scripts/wiki.py install --target all --mode link
 # Or target one harness: agy | claude | codex | pi
 ```
 
-### 3. Optional Configuration
-Create `~/.config/wiki/config.json` (or `%APPDATA%\wiki\config.json` on Windows):
+### 3. Configuration & Per-Project Wiki Overrides
+Create `~/.agents/wiki.json` (shared across Antigravity, Pi, Codex, and Claude; override config path via `$WIKI_CONFIG`, with automatic legacy fallback to `~/.config/wiki/config.json` or `%APPDATA%\wiki\config.json` if `~/.agents/wiki.json` does not exist):
 
 ```json
 {
@@ -95,10 +95,40 @@ Create `~/.config/wiki/config.json` (or `%APPDATA%\wiki\config.json` on Windows)
     "maxItems": 4,
     "minScore": 4.5,
     "maxChars": 1600
+  },
+  "overrides": {
+    "~/dev/independent-project": "~/independent-project-wiki",
+    "~/work/client-a": {
+      "vaultDir": "~/work/client-a-wiki",
+      "autoCommit": false,
+      "compactThreshold": 3,
+      "hooks": {
+        "maxItems": 6
+      }
+    }
   }
 }
 ```
-(`hooks` is optional and applies to Antigravity's plugin `hooks.json` lifecycle hooks; set `"enabled": false` or toggle `sessionStart` / `preInvocation` individually.)
+
+You can also configure an independent wiki directly inside a project (or parent workspace folder) with a repo-local `.agents/wiki.json`:
+
+```json
+{
+  "vaultDir": "./wiki",
+  "autoCommit": false,
+  "compactThreshold": 3,
+  "hooks": {
+    "maxItems": 6
+  }
+}
+```
+
+- **Relative `vaultDir` resolution:** In `.agents/wiki.json`, relative paths (such as `./wiki` or `../my-wiki`) resolve relative to the directory containing `.agents/`. In global `overrides`, relative paths resolve relative to the matched override key path.
+- **Per-override settings:** Overrides can customize `vaultDir`, `autoCommit`, `compactThreshold`, and `hooks` (shallow-merged onto global `hooks`), inheriting any omitted keys from lower layers.
+- **Git worktree inheritance:** Linked `git worktree`s automatically inherit `.agents/wiki.json` and global `overrides` configured for their canonical repo root (via `git rev-parse --git-common-dir`).
+- **Precedence (highest to lowest):** `--vault` CLI flag > `$WIKI_DIR` > nearest `.agents/wiki.json` (excluding global `~/.agents/wiki.json`) > most specific matching entry in global `overrides` > global `vaultDir` > `~/wiki`.
+- **Cross-directory CLI usage:** Every vault command (`init`, `info`, `context`, `new`, `list`, `search`, `surface`, `backlinks`, `index`, `set-field`, `lint`, `sync-assets`, `commit`) accepts `--cwd <project-dir>` to evaluate project overrides when invoked outside the project directory. Run `python3 scripts/wiki.py init` inside an overridden project (or with `--cwd <project-dir>`) to initialize its independent Obsidian vault with the standard layout.
+- (`hooks` is optional and applies to Antigravity's plugin `hooks.json` lifecycle hooks; set `"enabled": false` or toggle `sessionStart` / `preInvocation` individually.)
 
 ## Running Tests
 

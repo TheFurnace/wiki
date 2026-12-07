@@ -7,7 +7,7 @@ description: "Audit Obsidian wiki health: checks broken wikilinks, orphan notes,
 
 Keep the wiki graph healthy and surface buildup early without enforcing arbitrary v1 line-count limits.
 
-> **CLI path:** Invoke `python3 <plugin-root>/scripts/wiki.py`, where `<plugin-root>` is `../..` relative to this `SKILL.md` file's resolved directory (`../../scripts/wiki.py`).
+> **CLI path:** Invoke `python3 <plugin-root>/scripts/wiki.py`, where `<plugin-root>` is `../..` relative to this `SKILL.md` file's resolved directory (`../../scripts/wiki.py`). Pass `--cwd <project-dir>` (or `--vault <dir>`) when auditing an independent project-overridden wiki from outside its directory.
 
 ## Procedure
 

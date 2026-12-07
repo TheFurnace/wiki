@@ -805,6 +805,334 @@ class WikiUnitTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(json.loads(proc.stdout), {})
 
+    def test_global_config_path_primary_and_legacy_fallback(self) -> None:
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir()
+        proj_dir = fake_home / "dev" / "sample-proj"
+        proj_dir.mkdir(parents=True)
+
+        old_home = os.environ.get("HOME")
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        old_wcfg = os.environ.get("WIKI_CONFIG")
+        try:
+            os.environ["HOME"] = str(fake_home)
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            os.environ.pop("WIKI_CONFIG", None)
+
+            primary = fake_home / ".agents" / "wiki.json"
+            legacy = fake_home / ".config" / "wiki" / "config.json"
+
+            # Neither exists: defaults to ~/.agents/wiki.json
+            self.assertEqual(wiki.get_config_path(), primary)
+
+            # Legacy only: falls back to ~/.config/wiki/config.json
+            legacy_vault = self.root / "legacy-vault"
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            legacy.write_text(json.dumps({"vaultDir": str(legacy_vault)}), encoding="utf-8")
+            self.assertEqual(wiki.get_config_path(), legacy)
+            eff_legacy = wiki.resolve_effective_config(cwd=proj_dir)
+            self.assertEqual(eff_legacy["wikiDir"], legacy_vault.resolve())
+            self.assertEqual(eff_legacy["wikiDirSource"], "global-config")
+            self.assertFalse(eff_legacy["isOverridden"])
+
+            # Primary exists: ~/.agents/wiki.json wins AND is never mistaken for a project-local config
+            primary_vault = self.root / "primary-vault"
+            primary.parent.mkdir(parents=True, exist_ok=True)
+            primary.write_text(json.dumps({"vaultDir": str(primary_vault), "autoCommit": True}), encoding="utf-8")
+            self.assertEqual(wiki.get_config_path(), primary)
+            eff_primary = wiki.resolve_effective_config(cwd=proj_dir)
+            self.assertEqual(eff_primary["wikiDir"], primary_vault.resolve())
+            self.assertEqual(eff_primary["wikiDirSource"], "global-config")
+            self.assertFalse(eff_primary["isOverridden"])
+            self.assertIsNone(eff_primary["projectConfigPath"])
+            self.assertTrue(eff_primary["autoCommit"])
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+            if old_wcfg is None:
+                os.environ.pop("WIKI_CONFIG", None)
+            else:
+                os.environ["WIKI_CONFIG"] = old_wcfg
+
+    def test_project_wiki_root_overrides_precedence_and_worktrees(self) -> None:
+        git_check = wiki.run_git(["--version"], self.root)
+        if not git_check["available"]:
+            self.skipTest("git not available in test environment")
+
+        global_vault = self.root / "global-vault"
+        work_vault = self.root / "work-vault"
+        client_vault = self.root / "client-vault"
+
+        work_root = self.root / "work"
+        client_repo = work_root / "client-a"
+        client_sub = client_repo / "services" / "api"
+        client_sub.mkdir(parents=True)
+        other_work = work_root / "client-b"
+        other_work.mkdir(parents=True)
+        sibling_non_match = self.root / "work-other"
+        sibling_non_match.mkdir(parents=True)
+
+        # Initialize client-a as a git repo + linked worktree outside work_root
+        run_git_ok(["init", "-b", "main"], client_repo)
+        run_git_ok(["config", "user.name", "Test"], client_repo)
+        run_git_ok(["config", "user.email", "test@local"], client_repo)
+        (client_repo / "README.md").write_text("client-a\n", encoding="utf-8")
+        run_git_ok(["add", "README.md"], client_repo)
+        run_git_ok(["commit", "-m", "init"], client_repo)
+        client_wt = self.root / "wt-client-a"
+        run_git_ok(["worktree", "add", "-b", "feat/override", str(client_wt)], client_repo)
+
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "vaultDir": str(global_vault),
+                    "compactThreshold": 5,
+                    "autoCommit": True,
+                    "hooks": {"enabled": True, "maxItems": 4, "minScore": 4.5},
+                    "overrides": {
+                        str(work_root): str(work_vault),
+                        str(client_repo): {
+                            "vaultDir": str(client_vault),
+                            "autoCommit": False,
+                            "compactThreshold": 2,
+                            "hooks": {"maxItems": 7},
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Sibling dir with similar string prefix must NOT match work_root
+        eff_sib = wiki.resolve_effective_config(cwd=sibling_non_match)
+        self.assertEqual(eff_sib["wikiDir"], global_vault.resolve())
+        self.assertEqual(eff_sib["wikiDirSource"], "global-config")
+        self.assertFalse(eff_sib["isOverridden"])
+
+        # 2. String shorthand override matches other_work
+        eff_other = wiki.resolve_effective_config(cwd=other_work)
+        self.assertEqual(eff_other["wikiDir"], work_vault.resolve())
+        self.assertEqual(eff_other["wikiDirSource"], "global-override")
+        self.assertTrue(eff_other["isOverridden"])
+        self.assertTrue(eff_other["autoCommit"])  # inherited from global
+
+        # 3. More specific override wins for client_sub, inheriting omitted hook fields
+        eff_client = wiki.resolve_effective_config(cwd=client_sub)
+        self.assertEqual(eff_client["wikiDir"], client_vault.resolve())
+        self.assertEqual(eff_client["wikiDirSource"], "global-override")
+        self.assertFalse(eff_client["autoCommit"])
+        self.assertEqual(eff_client["compactThreshold"], 2)
+        self.assertEqual(eff_client["hooks"]["maxItems"], 7)
+        self.assertEqual(eff_client["hooks"]["minScore"], 4.5)
+
+        # 4. Linked worktree outside work_root inherits canonical repo's global override
+        eff_wt = wiki.resolve_effective_config(cwd=client_wt)
+        self.assertEqual(eff_wt["wikiDir"], client_vault.resolve())
+        self.assertEqual(eff_wt["wikiDirSource"], "global-override")
+        self.assertFalse(eff_wt["autoCommit"])
+        self.assertEqual(eff_wt["compactThreshold"], 2)
+
+        # 5. Repo-local .agents/wiki.json overrides global overrides with relative vaultDir
+        local_cfg = client_repo / ".agents" / "wiki.json"
+        local_cfg.parent.mkdir(parents=True, exist_ok=True)
+        local_cfg.write_text(
+            json.dumps(
+                {
+                    "vaultDir": "./docs/wiki",
+                    "compactThreshold": 3,
+                    "hooks": {"preInvocation": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        expected_local_vault = (client_repo / "docs" / "wiki").resolve()
+        eff_local = wiki.resolve_effective_config(cwd=client_sub)
+        self.assertEqual(eff_local["wikiDir"], expected_local_vault)
+        self.assertEqual(eff_local["wikiDirSource"], "project-config")
+        self.assertTrue(eff_local["isOverridden"])
+        self.assertEqual(eff_local["projectConfigPath"], local_cfg.resolve())
+        self.assertEqual(eff_local["compactThreshold"], 3)
+        self.assertFalse(eff_local["autoCommit"])  # inherited from global override layer
+        self.assertEqual(eff_local["hooks"]["maxItems"], 7)  # inherited from global override layer
+        self.assertFalse(eff_local["hooks"]["preInvocation"])
+
+        # Linked worktree also inherits untracked .agents/wiki.json from canonical repo root
+        eff_wt_local = wiki.resolve_effective_config(cwd=client_wt)
+        self.assertEqual(eff_wt_local["wikiDir"], expected_local_vault)
+        self.assertEqual(eff_wt_local["wikiDirSource"], "project-config")
+        self.assertEqual(eff_wt_local["projectConfigPath"], local_cfg.resolve())
+
+        # 6. WIKI_DIR env var and explicit --vault outrank project config
+        os.environ["WIKI_DIR"] = str(self.root / "env-vault")
+        try:
+            eff_env = wiki.resolve_effective_config(cwd=client_sub)
+            self.assertEqual(eff_env["wikiDir"], (self.root / "env-vault").resolve())
+            self.assertEqual(eff_env["wikiDirSource"], "env")
+            self.assertFalse(eff_env["isOverridden"])
+
+            eff_cli = wiki.resolve_effective_config(explicit_vault=str(self.root / "cli-vault"), cwd=client_sub)
+            self.assertEqual(eff_cli["wikiDir"], (self.root / "cli-vault").resolve())
+            self.assertEqual(eff_cli["wikiDirSource"], "cli")
+        finally:
+            os.environ.pop("WIKI_DIR", None)
+
+    def test_independent_project_wiki_cli_isolation_and_hooks(self) -> None:
+        git_check = wiki.run_git(["--version"], self.root)
+        if not git_check["available"]:
+            self.skipTest("git not available in test environment")
+
+        script = str(Path(__file__).resolve().parent / "wiki.py")
+        main_vault = self.root / "main-vault"
+        indep_vault = self.root / "indep-vault"
+
+        repo_main = self.root / "repo-main"
+        repo_indep = self.root / "repo-indep"
+        for r in (repo_main, repo_indep):
+            r.mkdir()
+            run_git_ok(["init", "-b", "main"], r)
+            run_git_ok(["config", "user.name", "Test"], r)
+            run_git_ok(["config", "user.email", "test@local"], r)
+            (r / "README.md").write_text(f"{r.name}\n", encoding="utf-8")
+            run_git_ok(["add", "README.md"], r)
+            run_git_ok(["commit", "-m", "init"], r)
+
+        # Global config points to main_vault with autoCommit: true
+        self.cfg_path.write_text(
+            json.dumps({"vaultDir": str(main_vault), "autoCommit": True, "compactThreshold": 5}),
+            encoding="utf-8",
+        )
+        # repo_indep has its own independent wiki with autoCommit: false and compactThreshold: 2
+        indep_cfg = repo_indep / ".agents" / "wiki.json"
+        indep_cfg.parent.mkdir(parents=True, exist_ok=True)
+        indep_cfg.write_text(
+            json.dumps(
+                {
+                    "vaultDir": str(indep_vault),
+                    "autoCommit": False,
+                    "compactThreshold": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def run_cli(*args: str, cwd: Path | None = None) -> dict:
+            proc = subprocess.run(
+                [sys.executable, script, *args],
+                cwd=str(cwd or self.root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"CLI failed ({args}): {proc.stderr}")
+            return json.loads(proc.stdout)
+
+        # Initialize both vaults independently via --cwd
+        run_cli("init", "--git", "--cwd", str(repo_main))
+        run_cli("init", "--git", "--cwd", str(repo_indep))
+
+        # Info reflects overridden vault and settings
+        info_indep = run_cli("info", "--cwd", str(repo_indep))
+        self.assertEqual(Path(info_indep["wikiDir"]), indep_vault.resolve())
+        self.assertEqual(info_indep["wikiDirSource"], "project-config")
+        self.assertTrue(info_indep["isOverridden"])
+        self.assertFalse(info_indep["autoCommit"])
+        self.assertEqual(info_indep["compactThreshold"], 2)
+
+        # Create notes in each project via --cwd; vaults stay completely isolated
+        run_cli("new", "project", "--slug", "repo-main", "--title", "Repo Main", "--repo", str(repo_main), "--cwd", str(repo_main))
+        run_cli("new", "topic", "--title", "Global Shared Topic", "--summary", "Only in main vault.", "--cwd", str(repo_main))
+
+        run_cli("new", "project", "--slug", "repo-indep", "--title", "Repo Indep", "--repo", str(repo_indep), "--cwd", str(repo_indep))
+        s1 = run_cli("new", "session", "--project", "repo-indep", "--title", "s1", "--cwd", str(repo_indep))
+        run_cli("new", "session", "--project", "repo-indep", "--title", "s2", "--cwd", str(repo_indep))
+        run_cli("new", "topic", "--title", "Quantum Flux Capacitor", "--summary", "Exclusive to independent wiki.", "--cwd", str(repo_indep))
+        run_cli("index", "--cwd", str(repo_indep))
+
+        # Main vault has zero knowledge of repo-indep; indep vault has zero knowledge of repo-main
+        self.assertEqual(run_cli("search", "Quantum Flux", "--cwd", str(repo_main))["count"], 0)
+        self.assertEqual(run_cli("search", "Quantum Flux", "--cwd", str(repo_indep))["count"], 1)
+        self.assertEqual(run_cli("search", "Global Shared", "--cwd", str(repo_indep))["count"], 0)
+
+        # Context honors compactThreshold=2 from override
+        ctx_indep = run_cli("context", "--cwd", str(repo_indep))
+        self.assertEqual(Path(ctx_indep["wikiDir"]), indep_vault.resolve())
+        self.assertTrue(ctx_indep["isOverridden"])
+        self.assertEqual(ctx_indep["compactThreshold"], 2)
+        self.assertTrue(ctx_indep["compactionRecommended"])
+
+        # Commit honors per-override autoCommit=false even though global autoCommit=true
+        commit_res = run_cli("commit", "--files", s1["relPath"], "-m", "chore: test", "--cwd", str(repo_indep))
+        self.assertFalse(commit_res["committed"])
+        self.assertEqual(commit_res["reason"], "auto-commit-disabled")
+
+        # Hooks resolve overridden vault from payload["cwd"] (no explicit vault_dir passed!)
+        state_dir = self.root / "hook-override-state"
+        r_main = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": "conv-shared", "cwd": str(repo_main)},
+            state_dir=state_dir,
+        )
+        r_indep = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": "conv-shared", "cwd": str(repo_indep)},
+            state_dir=state_dir,
+        )
+        self.assertIn(str(main_vault.resolve()), r_main["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("repo-main", r_main["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn(str(indep_vault.resolve()), r_indep["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("repo-indep", r_indep["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Per-override hooks.enabled=false disables hooks ONLY for repo_indep
+        indep_cfg.write_text(
+            json.dumps({"vaultDir": str(indep_vault), "hooks": {"enabled": False}}),
+            encoding="utf-8",
+        )
+        r_indep_off = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": "conv-off-check", "cwd": str(repo_indep)},
+            state_dir=state_dir,
+        )
+        r_main_on = hook.handle_hook_event(
+            {"hookEventName": "SessionStart", "conversationId": "conv-off-check", "cwd": str(repo_main)},
+            state_dir=state_dir,
+        )
+        self.assertEqual(r_indep_off, {})
+        self.assertIn("injectSteps", r_main_on)
+
+    def test_global_flags_accepted_before_and_after_subcommand(self) -> None:
+        parser = wiki.build_parser()
+
+        # Pre-subcommand flags (e.g., wiki.py --cwd /x info, wiki.py --vault /v context)
+        a_pre_cwd = parser.parse_args(["--cwd", "/tmp/proj", "context", "--query", "foo"])
+        self.assertEqual(a_pre_cwd.command, "context")
+        self.assertEqual(a_pre_cwd.cwd, "/tmp/proj")
+        self.assertIsNone(a_pre_cwd.vault)
+        self.assertEqual(a_pre_cwd.query, "foo")
+
+        a_pre_vault = parser.parse_args(["--vault", "/tmp/my-vault", "--json", "info"])
+        self.assertEqual(a_pre_vault.command, "info")
+        self.assertEqual(a_pre_vault.vault, "/tmp/my-vault")
+        self.assertTrue(a_pre_vault.json)
+
+        # Post-subcommand flags still work identically
+        a_post = parser.parse_args(["info", "--cwd", "/tmp/proj", "--vault", "/tmp/v", "--json"])
+        self.assertEqual(a_post.cwd, "/tmp/proj")
+        self.assertEqual(a_post.vault, "/tmp/v")
+        self.assertTrue(a_post.json)
+
+        # Post-subcommand overrides pre-subcommand if both are supplied
+        a_both = parser.parse_args(["--cwd", "/tmp/first", "info", "--cwd", "/tmp/second"])
+        self.assertEqual(a_both.cwd, "/tmp/second")
+
+        # Defaults preserved when omitted
+        a_none = parser.parse_args(["info"])
+        self.assertIsNone(a_none.cwd)
+        self.assertIsNone(a_none.vault)
+        self.assertFalse(a_none.json)
+
 
 if __name__ == "__main__":
     unittest.main()

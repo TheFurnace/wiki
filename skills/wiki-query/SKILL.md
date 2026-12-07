@@ -7,7 +7,7 @@ description: "Search and traverse the Obsidian wiki graph to answer questions ac
 
 Answer questions using the compiled knowledge graph without scanning the entire vault blindly.
 
-> **CLI path:** Invoke `python3 <plugin-root>/scripts/wiki.py`, where `<plugin-root>` is `../..` relative to this `SKILL.md` file's resolved directory (`../../scripts/wiki.py`).
+> **CLI path:** Invoke `python3 <plugin-root>/scripts/wiki.py`, where `<plugin-root>` is `../..` relative to this `SKILL.md` file's resolved directory (`../../scripts/wiki.py`). Pass `--cwd <project-dir>` (or `--vault <dir>`) when querying an independent project-overridden wiki from outside its directory.
 
 ## Procedure
 

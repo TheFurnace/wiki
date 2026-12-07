@@ -23,7 +23,7 @@ Periodically distill accumulated checkpoints into a clean, current Project Hub s
    python3 <plugin-root>/scripts/wiki.py context
    python3 <plugin-root>/scripts/wiki.py list --type session --project <projectSlug> --compacted false --sort name
    ```
-   (Pass `--project <slug>` if compacting a specific project from outside its repository.)
+   (Pass `--cwd <project-dir>` if compacting an overridden project from outside its repo, or `--project <slug>` for a project in the default vault.)
 
 2. **Read the full compaction set:**
    - Read the Project Hub (`projects/<slug>/<slug>.md`).
