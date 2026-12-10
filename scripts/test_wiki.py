@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -1132,6 +1134,66 @@ class WikiUnitTests(unittest.TestCase):
         self.assertIsNone(a_none.cwd)
         self.assertIsNone(a_none.vault)
         self.assertFalse(a_none.json)
+
+    def test_new_note_accepts_tags_comma_and_repeatable(self) -> None:
+        vault = self.root / "vault-tags"
+        wiki.init_vault(vault_dir=str(vault))
+
+        # Comma-separated --tags via CLI main() (preserving canonical 'topic' tag & deduplicating)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = wiki.main(
+                [
+                    "new",
+                    "topic",
+                    "--vault",
+                    str(vault),
+                    "--title",
+                    "Headless Godot Capture",
+                    "--domain",
+                    "game-dev",
+                    "--summary",
+                    "Xvfb capture recipe.",
+                    "--tags",
+                    "topic, godot, xvfb, capture, GODOT",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        created = json.loads(buf.getvalue())
+        raw = Path(created["path"]).read_text(encoding="utf-8")
+        has_fm, data, _ = wiki.parse_frontmatter(raw)
+        self.assertTrue(has_fm)
+        self.assertEqual(data["tags"], ["topic", "godot", "xvfb", "capture"])
+
+        # Repeatable --tag + mixed --tags on another note type (work)
+        wiki.create_note("project", vault_dir=str(vault), slug="demo", title="Demo")
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = wiki.main(
+                [
+                    "new",
+                    "work",
+                    "--vault",
+                    str(vault),
+                    "--project",
+                    "demo",
+                    "--title",
+                    "Capture Work",
+                    "--tag",
+                    "capture",
+                    "--tags",
+                    "unity, 2d-compositing",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        created_work = json.loads(buf2.getvalue())
+        _, work_data, _ = wiki.parse_frontmatter(Path(created_work["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(work_data["tags"], ["work", "capture", "unity", "2d-compositing"])
+
+        # Omitting --tag/--tags preserves template default unchanged
+        plain = wiki.create_note("topic", vault_dir=str(vault), title="Plain Topic")
+        _, plain_data, _ = wiki.parse_frontmatter(Path(plain["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(plain_data["tags"], ["topic"])
 
 
 if __name__ == "__main__":

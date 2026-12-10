@@ -1396,6 +1396,7 @@ def create_note(
     remote: str = "",
     primary_branch: str = "main",
     sources: list[str] | None = None,
+    tags: list[str] | None = None,
     overwrite: bool = False,
     cwd: str | None = None,
 ) -> dict[str, Any]:
@@ -1533,6 +1534,28 @@ def create_note(
                 content = dump_frontmatter(data) + body
     else:
         raise ValueError(f"Unsupported note type: {note_type}")
+
+    if tags:
+        parsed_tags: list[str] = []
+        for raw_item in tags:
+            for piece in str(raw_item).split(","):
+                cleaned = piece.strip()
+                if cleaned:
+                    parsed_tags.append(cleaned)
+        if parsed_tags:
+            has_fm, data, body = parse_frontmatter(content)
+            if has_fm:
+                existing = data.get("tags")
+                if not isinstance(existing, list):
+                    existing = [existing] if existing else []
+                merged = [str(x) for x in existing]
+                seen = {x.lower() for x in merged}
+                for tag_val in parsed_tags:
+                    if tag_val.lower() not in seen:
+                        merged.append(tag_val)
+                        seen.add(tag_val.lower())
+                data["tags"] = merged
+                content = dump_frontmatter(data) + body
 
     if dest.exists() and not overwrite:
         raise FileExistsError(f"Note already exists: {dest}")
@@ -2886,6 +2909,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--remote", default="")
     p_new.add_argument("--primary-branch", default="main")
     p_new.add_argument("--source", action="append", default=[], help="Source reference (repeatable)")
+    p_new.add_argument(
+        "--tag",
+        "--tags",
+        dest="tags",
+        action="append",
+        default=[],
+        help="Tag(s) to add to frontmatter (repeatable or comma-separated)",
+    )
     p_new.add_argument("--overwrite", action="store_true")
 
     p_list = sub.add_parser("list", help="Query wiki notes by frontmatter properties")
@@ -3002,6 +3033,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote=args.remote,
                 primary_branch=args.primary_branch,
                 sources=args.source,
+                tags=args.tags,
                 overwrite=args.overwrite,
                 cwd=args.cwd,
             )
